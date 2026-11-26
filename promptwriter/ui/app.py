@@ -363,6 +363,13 @@ class PromptGeneratorApp(
                 text_color="#ffffff",
             )
 
+    def set_retry_status(self, message, context):
+        if context == "image":
+            status_label = self.image_status_label
+        else:
+            status_label = self.status_label
+        status_label.configure(text=message, text_color="orange")
+
     def handle_generation_error(self, error_msg, context, elapsed=None, engine=None):
         if context == "image":
             output_text = self.image_output_text

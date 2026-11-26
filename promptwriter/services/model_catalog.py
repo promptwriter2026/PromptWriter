@@ -7,6 +7,35 @@ from promptwriter.config import (
 from promptwriter.storage.config_store import get_lm_studio_base_url
 
 
+def preferred_default_model(models):
+    """Pick the best default model, favoring standard flash / flash-lite.
+
+    Falls back to the first model when nothing in the flash family is present,
+    so Groq/Local lists keep their existing order.
+    """
+    ranked = []
+    for position, model in enumerate(models or []):
+        if not isinstance(model, str):
+            continue
+        name = model.strip()
+        if not name:
+            continue
+        normalized = name.lower()
+        if "flash-lite" in normalized:
+            tier = 1
+        elif "flash" in normalized:
+            tier = 0
+        elif "pro" in normalized:
+            tier = 3
+        else:
+            tier = 2
+        ranked.append((tier, position, name))
+    if not ranked:
+        return ""
+    ranked.sort(key=lambda item: (item[0], item[1]))
+    return ranked[0][2]
+
+
 def filter_gemini_models(models):
     filtered_models = set()
     for model in models:

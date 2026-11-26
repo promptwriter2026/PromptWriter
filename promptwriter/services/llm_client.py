@@ -1,4 +1,6 @@
+import random
 import re
+import time
 from urllib.parse import quote
 
 import requests
@@ -12,6 +14,39 @@ DEFAULT_VISION_TOP_P = 0.2
 DEFAULT_GROQ_MAX_TOKENS = 6500
 DEFAULT_LOCAL_MAX_TOKENS = 2048
 MAX_PRESENCE_PENALTY = 2.0
+
+GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
+# Transient Gemini failures retry with an exponential backoff before failing over.
+GEMINI_5XX_MAX_RETRIES = 3
+GEMINI_5XX_BACKOFF_SECONDS = (2.0, 4.0, 8.0)
+# Rate-limited models only get one quick retry so zero-quota models do not stall.
+GEMINI_429_MAX_RETRIES = 1
+GEMINI_429_RETRY_DELAY_SECONDS = 2.0
+GEMINI_RETRY_JITTER_MIN = 0.2
+GEMINI_RETRY_JITTER_MAX = 1.2
+# How many alternate models to try after the selected model keeps failing.
+GEMINI_MAX_FALLBACK_MODELS = 2
+GEMINI_TRANSIENT_STATUS_CODES = frozenset({408, 500, 502, 503, 504})
+GEMINI_FAILOVER_STATUS_CODES = frozenset({400, 404})
+GEMINI_STATUS_REASONS = {
+    429: "rate limited",
+    500: "server error",
+    502: "bad gateway",
+    503: "overloaded",
+    504: "gateway timeout",
+}
+
+
+class GeminiAPIError(requests.exceptions.RequestException):
+    """Gemini HTTP/API failure with the parsed detail and a failover hint."""
+
+    def __init__(
+        self, message, status_code=None, api_status=None, allow_failover=True
+    ):
+        super().__init__(message)
+        self.status_code = status_code
+        self.api_status = api_status
+        self.allow_failover = allow_failover
 
 
 def _presence_penalty_value(value):
@@ -59,6 +94,251 @@ def _build_chat_messages(system_prompt, user_text, image_base64):
     return messages
 
 
+def _gemini_url(model):
+    return f"{GEMINI_API_BASE}/{quote(model, safe='')}:generateContent"
+
+
+def _gemini_error_details(response):
+    """Extract status code, message, and API status from a Gemini error body."""
+    status_code = getattr(response, "status_code", None)
+    if not isinstance(status_code, int):
+        status_code = None
+    message = None
+    api_status = None
+    try:
+        data = response.json()
+    except ValueError:
+        data = None
+    if isinstance(data, dict):
+        error = data.get("error")
+        if isinstance(error, dict):
+            text = error.get("message")
+            if isinstance(text, str) and text.strip():
+                message = text.strip()
+            status = error.get("status")
+            if isinstance(status, str) and status.strip():
+                api_status = status.strip()
+            code = error.get("code")
+            if status_code is None and isinstance(code, int):
+                status_code = code
+    if message is None:
+        reason = getattr(response, "reason", None)
+        if isinstance(reason, str) and reason.strip():
+            message = reason.strip()
+        elif status_code is not None:
+            message = f"HTTP {status_code}"
+        else:
+            message = "unknown error"
+    return status_code, message, api_status
+
+
+def _format_gemini_error(status_code, message, api_status):
+    label = "Gemini API error"
+    if status_code is not None:
+        label += f" {status_code}"
+    if api_status:
+        label += f" ({api_status})"
+    return f"{label}: {message}"
+
+
+def _gemini_error_kind(status_code):
+    if status_code is None:
+        return "fatal"
+    if status_code in GEMINI_TRANSIENT_STATUS_CODES or status_code >= 500:
+        return "transient"
+    if status_code == 429:
+        return "rate_limited"
+    if status_code in GEMINI_FAILOVER_STATUS_CODES:
+        return "failover"
+    return "fatal"
+
+
+def _gemini_retry_message(status_code, attempt, total):
+    reason = GEMINI_STATUS_REASONS.get(status_code)
+    if not reason:
+        reason = (
+            "temporarily unavailable"
+            if status_code is not None and status_code >= 500
+            else "error"
+        )
+    return f"Gemini {status_code} {reason}, retrying ({attempt}/{total})..."
+
+
+def _gemini_fallback_rank(name):
+    normalized = name.lower()
+    if "flash-lite" in normalized:
+        return 0
+    if "flash" in normalized:
+        return 1
+    if "pro" in normalized:
+        return 3
+    return 2
+
+
+def _gemini_candidate_models(primary, fallback_models):
+    ordered = [primary]
+    seen = {primary}
+    ranked = []
+    for position, model in enumerate(fallback_models or []):
+        if not isinstance(model, str):
+            continue
+        name = model.strip()
+        if not name or name in seen:
+            continue
+        ranked.append((_gemini_fallback_rank(name), position, name))
+    ranked.sort(key=lambda item: (item[0], item[1]))
+    for _, _, name in ranked:
+        if len(ordered) - 1 >= GEMINI_MAX_FALLBACK_MODELS:
+            break
+        if name in seen:
+            continue
+        seen.add(name)
+        ordered.append(name)
+    return ordered
+
+
+def _parse_gemini_response(response):
+    response_data = response.json()
+    if not isinstance(response_data, dict):
+        raise ValueError("Gemini returned an invalid response.")
+    candidates = response_data.get("candidates")
+    if not isinstance(candidates, list) or not candidates:
+        raise ValueError("Gemini returned no generated candidates.")
+    content = candidates[0].get("content", {})
+    parts = content.get("parts", []) if isinstance(content, dict) else []
+    generated_text = "\n".join(
+        part["text"]
+        for part in parts
+        if isinstance(part, dict) and isinstance(part.get("text"), str)
+    ).strip()
+    if not generated_text:
+        raise ValueError("Gemini returned an empty response.")
+    usage = response_data.get("usage", {})
+    total_used = usage.get("total_tokens", 0) if isinstance(usage, dict) else 0
+    return generated_text, total_used
+
+
+def _wait_before_retry(
+    sleep_fn,
+    jitter_fn,
+    base_delay,
+    status_callback,
+    api_error,
+    attempt,
+    total,
+):
+    if status_callback:
+        if api_error.status_code is None:
+            message = f"Gemini connection error, retrying ({attempt}/{total})..."
+        else:
+            message = _gemini_retry_message(api_error.status_code, attempt, total)
+        status_callback(message)
+    sleep_fn(base_delay + jitter_fn(GEMINI_RETRY_JITTER_MIN, GEMINI_RETRY_JITTER_MAX))
+
+
+def _request_gemini_attempt(
+    api_key, model, payload, *, status_callback, sleep_fn, jitter_fn, timeout
+):
+    url = _gemini_url(model)
+    headers = {
+        "x-goog-api-key": api_key,
+        "Content-Type": "application/json",
+    }
+    transient_retries = 0
+    rate_limit_retries = 0
+    while True:
+        try:
+            response = requests.post(
+                url, headers=headers, json=payload, timeout=timeout
+            )
+        except requests.exceptions.RequestException as error:
+            kind = "transient"
+            api_error = GeminiAPIError(
+                f"Gemini connection error: {error}",
+                status_code=None,
+                allow_failover=True,
+            )
+        else:
+            if 200 <= response.status_code < 300:
+                return _parse_gemini_response(response)
+            status_code, message, api_status = _gemini_error_details(response)
+            kind = _gemini_error_kind(status_code)
+            api_error = GeminiAPIError(
+                _format_gemini_error(status_code, message, api_status),
+                status_code=status_code,
+                api_status=api_status,
+                allow_failover=kind != "fatal",
+            )
+
+        if kind == "transient" and transient_retries < GEMINI_5XX_MAX_RETRIES:
+            transient_retries += 1
+            delay = GEMINI_5XX_BACKOFF_SECONDS[transient_retries - 1]
+            _wait_before_retry(
+                sleep_fn,
+                jitter_fn,
+                delay,
+                status_callback,
+                api_error,
+                transient_retries,
+                GEMINI_5XX_MAX_RETRIES,
+            )
+            continue
+        if kind == "rate_limited" and rate_limit_retries < GEMINI_429_MAX_RETRIES:
+            rate_limit_retries += 1
+            _wait_before_retry(
+                sleep_fn,
+                jitter_fn,
+                GEMINI_429_RETRY_DELAY_SECONDS,
+                status_callback,
+                api_error,
+                rate_limit_retries,
+                GEMINI_429_MAX_RETRIES,
+            )
+            continue
+        raise api_error
+
+
+def _request_gemini(
+    api_key,
+    api_model,
+    payload,
+    *,
+    fallback_models=None,
+    status_callback=None,
+    sleep_fn=None,
+    jitter_fn=None,
+    timeout=60,
+):
+    if sleep_fn is None:
+        sleep_fn = time.sleep
+    if jitter_fn is None:
+        jitter_fn = random.uniform
+    models = _gemini_candidate_models(api_model, fallback_models)
+    last_error = None
+    for index, model in enumerate(models):
+        if index > 0 and status_callback:
+            status_callback(f"Switching to fallback model {model}...")
+        try:
+            generated_text, total_used = _request_gemini_attempt(
+                api_key,
+                model,
+                payload,
+                status_callback=status_callback,
+                sleep_fn=sleep_fn,
+                jitter_fn=jitter_fn,
+                timeout=timeout,
+            )
+        except GeminiAPIError as error:
+            last_error = error
+            if not error.allow_failover:
+                raise
+            continue
+        return generated_text, total_used, model
+    if last_error is not None:
+        raise last_error
+    raise ValueError("Gemini request failed.")
+
+
 def request_generated_prompt(
     engine,
     api_key,
@@ -75,19 +355,19 @@ def request_generated_prompt(
     max_tokens=None,
     disable_thinking=False,
     base_url=None,
+    fallback_models=None,
+    status_callback=None,
+    return_model=False,
+    sleep_fn=None,
+    jitter_fn=None,
 ):
     system_text, user_text = _split_request_text(request_text, system_prompt)
     default_top_p = DEFAULT_VISION_TOP_P if image_base64 else DEFAULT_TEXT_TOP_P
 
+    url = None
+    headers = None
+    payload = None
     if engine == "Gemini":
-        url = (
-            "https://generativelanguage.googleapis.com/v1beta/models/"
-            f"{quote(api_model, safe='')}:generateContent"
-        )
-        headers = {
-            "x-goog-api-key": api_key,
-            "Content-Type": "application/json",
-        }
         parts = [{"text": user_text}]
         if image_base64:
             parts.append(
@@ -161,34 +441,34 @@ def request_generated_prompt(
         raise ValueError(f"Unsupported LLM engine: {engine}")
 
     timeout = 300 if engine == LOCAL_ENGINE else 60
-    response = requests.post(url, headers=headers, json=payload, timeout=timeout)
-    response.raise_for_status()
-    quota = None
-    if engine == "Groq":
-        quota = (
-            response.headers.get("x-ratelimit-remaining-tokens"),
-            response.headers.get("x-ratelimit-limit-tokens"),
-        )
-    response_data = response.json()
-    if not isinstance(response_data, dict):
-        raise ValueError(f"{engine} returned an invalid response.")
-    usage = response_data.get("usage", {})
-    total_used = usage.get("total_tokens", 0) if isinstance(usage, dict) else 0
+    model_used = api_model
 
     if engine == "Gemini":
-        candidates = response_data.get("candidates")
-        if not isinstance(candidates, list) or not candidates:
-            raise ValueError("Gemini returned no generated candidates.")
-        content = candidates[0].get("content", {})
-        parts = content.get("parts", []) if isinstance(content, dict) else []
-        generated_text = "\n".join(
-            part["text"]
-            for part in parts
-            if isinstance(part, dict) and isinstance(part.get("text"), str)
-        ).strip()
-        if not generated_text:
-            raise ValueError("Gemini returned an empty response.")
+        generated_text, total_used, model_used = _request_gemini(
+            api_key,
+            api_model,
+            payload,
+            fallback_models=fallback_models,
+            status_callback=status_callback,
+            sleep_fn=sleep_fn,
+            jitter_fn=jitter_fn,
+            timeout=timeout,
+        )
+        quota = None
     else:
+        response = requests.post(url, headers=headers, json=payload, timeout=timeout)
+        response.raise_for_status()
+        quota = None
+        if engine == "Groq":
+            quota = (
+                response.headers.get("x-ratelimit-remaining-tokens"),
+                response.headers.get("x-ratelimit-limit-tokens"),
+            )
+        response_data = response.json()
+        if not isinstance(response_data, dict):
+            raise ValueError(f"{engine} returned an invalid response.")
+        usage = response_data.get("usage", {})
+        total_used = usage.get("total_tokens", 0) if isinstance(usage, dict) else 0
         choices = response_data.get("choices")
         if not isinstance(choices, list) or not choices:
             raise ValueError(f"{engine} returned no chat completion choices.")
@@ -230,6 +510,8 @@ def request_generated_prompt(
             f"{engine} returned numeric content instead of a generated prompt: "
             f"{generated_text}"
         )
+    if return_model:
+        return generated_text, quota, total_used, model_used
     if include_quota:
         return generated_text, quota, total_used
     return generated_text

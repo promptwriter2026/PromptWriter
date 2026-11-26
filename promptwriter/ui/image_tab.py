@@ -600,6 +600,16 @@ class ImagePromptTabMixin:
             )
             return
 
+        fallback_models = []
+        if engine == "Gemini":
+            available = getattr(self, "available_models", {}).get("Gemini", [])
+            if isinstance(available, (list, tuple)):
+                fallback_models = [
+                    model
+                    for model in available
+                    if isinstance(model, str) and model and model != api_model
+                ]
+
         free_external_vram_first = False
         if engine == LOCAL_ENGINE:
             proceed, free_external_vram_first = (
@@ -636,6 +646,7 @@ class ImagePromptTabMixin:
                 generation_settings,
                 force_single_line,
                 free_external_vram_first,
+                fallback_models,
             ),
             daemon=True,
         ).start()
@@ -654,7 +665,11 @@ class ImagePromptTabMixin:
         generation_settings,
         force_single_line,
         free_external_vram_first=False,
+        fallback_models=None,
     ):
+        status_callback = lambda message: self.after(
+            0, self.set_retry_status, message, "image"
+        )
         start_time = None
         elapsed = None
         try:
@@ -667,7 +682,7 @@ class ImagePromptTabMixin:
                 )
             image_base64 = optimize_image_for_api(image_path)
             start_time = time.time()
-            generated_prompt, quota, total_used = request_generated_prompt(
+            generated_prompt, quota, total_used, model_used = request_generated_prompt(
                 engine,
                 api_key,
                 api_model,
@@ -682,6 +697,9 @@ class ImagePromptTabMixin:
                 disable_thinking=generation_settings.get(
                     "disable_thinking", False
                 ),
+                fallback_models=fallback_models,
+                status_callback=status_callback,
+                return_model=True,
             )
             elapsed = time.time() - start_time
             if engine == LOCAL_ENGINE and auto_unload:
@@ -728,6 +746,7 @@ class ImagePromptTabMixin:
             api_model,
             image_path,
             force_single_line,
+            model_used,
         )
 
     def _on_image_generation_success(
@@ -742,6 +761,7 @@ class ImagePromptTabMixin:
         api_model,
         image_path,
         force_single_line,
+        model_used=None,
     ):
         if not isinstance(generated_prompt, str):
             self._on_image_generation_error(
@@ -760,6 +780,7 @@ class ImagePromptTabMixin:
                 "LLM", "The generation result was empty.", elapsed
             )
             return
+        used_model = model_used or api_model
         history_error = None
         try:
             insert_generation(
@@ -768,7 +789,7 @@ class ImagePromptTabMixin:
                 generation_settings,
                 source_tab="image_to_prompt",
                 engine=engine,
-                model=api_model,
+                model=used_model,
                 image_path=image_path,
             )
         except (OSError, ValueError, sqlite3.Error) as error:
@@ -782,8 +803,14 @@ class ImagePromptTabMixin:
         self._update_quota_label(
             self.image_quota_label, engine, quota, total_used
         )
+        if history_error:
+            status_text = history_error
+        elif model_used and model_used != api_model:
+            status_text = f"Ready (used fallback model: {model_used})"
+        else:
+            status_text = "Ready"
         self.image_status_label.configure(
-            text=history_error or "Ready",
+            text=status_text,
             text_color="red" if history_error else "gray",
         )
         self._refresh_history()

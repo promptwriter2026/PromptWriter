@@ -30,6 +30,7 @@ from promptwriter.services.prompt_builder import (
 )
 from promptwriter.ui import generator_tab, help_tab
 from promptwriter.ui.generator_tab import GeneratorTabMixin
+from promptwriter.ui.model_selector import ModelSelectorMixin
 from promptwriter.ui.help_tab import (
     HELP_GUIDE_TAB,
     HELP_LICENSE_TAB,
@@ -2356,6 +2357,349 @@ class TooltipDismissBindingTests(unittest.TestCase):
         tooltip._hide()
 
         self.assertIsNone(tooltip._window)
+
+
+def gemini_ok_response(text):
+    return FakeResponse(
+        {"candidates": [{"content": {"parts": [{"text": text}]}}]}
+    )
+
+
+def gemini_error_response(status, message, api_status="ERROR"):
+    return FakeResponse(
+        {"error": {"code": status, "status": api_status, "message": message}},
+        status_code=status,
+    )
+
+
+class GeminiErrorParsingTests(unittest.TestCase):
+    def test_error_body_message_and_status_are_parsed(self):
+        response = gemini_error_response(
+            400, "API key not valid. Please pass a valid API key.", "INVALID_ARGUMENT"
+        )
+        with patch.object(
+            llm_client.requests, "post", return_value=response
+        ) as post:
+            with self.assertRaises(llm_client.GeminiAPIError) as ctx:
+                llm_client.request_generated_prompt(
+                    "Gemini", "key", "gemini-2.5-pro", "USER"
+                )
+        error = ctx.exception
+        self.assertEqual(error.status_code, 400)
+        self.assertIn("Gemini API error 400", str(error))
+        self.assertIn("INVALID_ARGUMENT", str(error))
+        self.assertIn("API key not valid", str(error))
+        self.assertEqual(post.call_count, 1)
+
+    def test_503_error_body_is_surfaced_after_retries(self):
+        response = gemini_error_response(
+            503, "The model is overloaded.", "UNAVAILABLE"
+        )
+        with patch.object(
+            llm_client.requests, "post", return_value=response
+        ) as post:
+            with self.assertRaises(llm_client.GeminiAPIError) as ctx:
+                llm_client.request_generated_prompt(
+                    "Gemini",
+                    "key",
+                    "gemini-2.5-pro",
+                    "USER",
+                    sleep_fn=lambda _delay: None,
+                    jitter_fn=lambda low, high: 0.0,
+                )
+        self.assertIn("overloaded", str(ctx.exception))
+        self.assertEqual(post.call_count, 4)
+
+
+class GeminiRetryAndFallbackTests(unittest.TestCase):
+    def test_transient_5xx_retries_with_exponential_backoff_and_jitter(self):
+        responses = [
+            gemini_error_response(503, "overloaded"),
+            gemini_error_response(503, "overloaded"),
+            gemini_error_response(503, "overloaded"),
+            gemini_ok_response("a prompt"),
+        ]
+        sleeps, statuses = [], []
+        with patch.object(
+            llm_client.requests, "post", side_effect=responses
+        ) as post:
+            result = llm_client.request_generated_prompt(
+                "Gemini",
+                "key",
+                "gemini-2.5-flash",
+                "USER",
+                status_callback=statuses.append,
+                sleep_fn=sleeps.append,
+                jitter_fn=lambda low, high: 0.5,
+                return_model=True,
+            )
+        self.assertEqual(result, ("a prompt", None, 0, "gemini-2.5-flash"))
+        self.assertEqual(post.call_count, 4)
+        self.assertEqual([round(delay, 1) for delay in sleeps], [2.5, 4.5, 8.5])
+        self.assertEqual(
+            statuses,
+            [
+                "Gemini 503 overloaded, retrying (1/3)...",
+                "Gemini 503 overloaded, retrying (2/3)...",
+                "Gemini 503 overloaded, retrying (3/3)...",
+            ],
+        )
+
+    def test_429_retries_once_then_fails_over(self):
+        responses = [
+            gemini_error_response(429, "quota exhausted"),
+            gemini_error_response(429, "quota exhausted"),
+            gemini_ok_response("fallback prompt"),
+        ]
+        sleeps, statuses = [], []
+        with patch.object(
+            llm_client.requests, "post", side_effect=responses
+        ) as post:
+            result = llm_client.request_generated_prompt(
+                "Gemini",
+                "key",
+                "gemini-2.5-pro",
+                "USER",
+                fallback_models=["gemini-2.5-flash"],
+                status_callback=statuses.append,
+                sleep_fn=sleeps.append,
+                jitter_fn=lambda low, high: 0.0,
+                return_model=True,
+            )
+        self.assertEqual(result[0], "fallback prompt")
+        self.assertEqual(result[3], "gemini-2.5-flash")
+        self.assertEqual(post.call_count, 3)
+        self.assertEqual([round(delay, 1) for delay in sleeps], [2.0])
+        self.assertEqual(
+            statuses,
+            [
+                "Gemini 429 rate limited, retrying (1/1)...",
+                "Switching to fallback model gemini-2.5-flash...",
+            ],
+        )
+        url_0 = post.call_args_list[0].args[0]
+        url_2 = post.call_args_list[2].args[0]
+        self.assertIn("models/gemini-2.5-pro:generateContent", url_0)
+        self.assertIn("models/gemini-2.5-flash:generateContent", url_2)
+
+    def test_400_and_404_fail_over_without_retry(self):
+        for status in (400, 404):
+            with self.subTest(status=status):
+                responses = [
+                    gemini_error_response(status, "bad request"),
+                    gemini_ok_response("ok"),
+                ]
+                sleeps, statuses = [], []
+                with patch.object(
+                    llm_client.requests, "post", side_effect=responses
+                ) as post:
+                    result = llm_client.request_generated_prompt(
+                        "Gemini",
+                        "key",
+                        "gemini-2.5-pro",
+                        "USER",
+                        fallback_models=["gemini-2.5-flash"],
+                        status_callback=statuses.append,
+                        sleep_fn=sleeps.append,
+                        jitter_fn=lambda low, high: 0.0,
+                        return_model=True,
+                    )
+                self.assertEqual(result[3], "gemini-2.5-flash")
+                self.assertEqual(post.call_count, 2)
+                self.assertEqual(sleeps, [])
+                self.assertEqual(
+                    statuses, ["Switching to fallback model gemini-2.5-flash..."]
+                )
+
+    def test_fatal_client_error_does_not_fail_over(self):
+        with patch.object(
+            llm_client.requests,
+            "post",
+            return_value=gemini_error_response(401, "unauthorized"),
+        ) as post:
+            with self.assertRaises(llm_client.GeminiAPIError):
+                llm_client.request_generated_prompt(
+                    "Gemini",
+                    "key",
+                    "gemini-2.5-pro",
+                    "USER",
+                    fallback_models=["gemini-2.5-flash"],
+                    sleep_fn=lambda _delay: None,
+                    jitter_fn=lambda low, high: 0.0,
+                )
+        self.assertEqual(post.call_count, 1)
+
+    def test_fallback_prefers_flash_models_and_skips_pro(self):
+        responses = [gemini_error_response(503, "overloaded")] * 4 + [
+            gemini_ok_response("ok")
+        ]
+        with patch.object(
+            llm_client.requests, "post", side_effect=responses
+        ) as post:
+            result = llm_client.request_generated_prompt(
+                "Gemini",
+                "key",
+                "gemini-2.5-pro",
+                "USER",
+                fallback_models=[
+                    "gemini-2.5-pro-aux",
+                    "gemini-2.5-flash",
+                    "gemini-2.5-flash-lite",
+                ],
+                sleep_fn=lambda _delay: None,
+                jitter_fn=lambda low, high: 0.0,
+                return_model=True,
+            )
+        self.assertEqual(result[3], "gemini-2.5-flash-lite")
+        urls = [call.args[0] for call in post.call_args_list]
+        self.assertIn("gemini-2.5-flash-lite", urls[-1])
+        self.assertFalse(any("gemini-2.5-pro-aux" in url for url in urls))
+
+    def test_fallback_is_limited_to_two_models(self):
+        responses = [gemini_error_response(400, "bad")] * 5
+        with patch.object(
+            llm_client.requests, "post", side_effect=responses
+        ) as post:
+            with self.assertRaises(llm_client.GeminiAPIError):
+                llm_client.request_generated_prompt(
+                    "Gemini",
+                    "key",
+                    "gemini-2.5-pro",
+                    "USER",
+                    fallback_models=["gemini-a", "gemini-b", "gemini-c"],
+                    sleep_fn=lambda _delay: None,
+                    jitter_fn=lambda low, high: 0.0,
+                )
+        urls = [call.args[0] for call in post.call_args_list]
+        self.assertEqual(len(urls), 3)
+        self.assertFalse(any("gemini-c" in url for url in urls))
+
+    def test_model_used_reported_for_primary_success(self):
+        with patch.object(
+            llm_client.requests, "post", return_value=gemini_ok_response("p")
+        ):
+            result = llm_client.request_generated_prompt(
+                "Gemini",
+                "key",
+                "gemini-2.5-flash",
+                "USER",
+                return_model=True,
+            )
+        self.assertEqual(result, ("p", None, 0, "gemini-2.5-flash"))
+
+
+class PreferredDefaultModelTests(unittest.TestCase):
+    def test_prefers_flash_even_when_not_alphabetically_first(self):
+        models = ["gemini-2.5-embedding", "gemini-2.5-flash", "gemini-2.5-pro"]
+        self.assertEqual(
+            model_catalog.preferred_default_model(models), "gemini-2.5-flash"
+        )
+
+    def test_prefers_standard_flash_over_flash_lite(self):
+        models = ["gemini-2.5-flash-lite", "gemini-2.5-flash"]
+        self.assertEqual(
+            model_catalog.preferred_default_model(models), "gemini-2.5-flash"
+        )
+
+    def test_falls_back_to_flash_lite_when_only_lite_available(self):
+        models = ["custom-a", "gemini-2.5-flash-lite", "gemini-2.5-pro"]
+        self.assertEqual(
+            model_catalog.preferred_default_model(models), "gemini-2.5-flash-lite"
+        )
+
+    def test_falls_back_to_first_model_when_no_flash_family(self):
+        models = ["qwen-72b", "llama-3"]
+        self.assertEqual(
+            model_catalog.preferred_default_model(models), "qwen-72b"
+        )
+
+    def test_empty_list_returns_empty_string(self):
+        self.assertEqual(model_catalog.preferred_default_model([]), "")
+
+
+class _MenuRecorder:
+    def __init__(self):
+        self.values = None
+        self.value = None
+
+    def configure(self, **kwargs):
+        if "values" in kwargs:
+            self.values = list(kwargs["values"])
+
+    def set(self, value):
+        self.value = value
+
+    def get(self):
+        return self.value
+
+
+class DefaultModelSelectionTests(unittest.TestCase):
+    def _host(self, models):
+        return SimpleNamespace(
+            available_models={"Gemini": models, "Groq": [], LOCAL_ENGINE: []},
+            api_model_menu=_MenuRecorder(),
+            generator_selected_models={},
+            saved_generator_api_model=None,
+            saved_generator_api_engine=None,
+            image_api_model_menu=_MenuRecorder(),
+            vision_selected_models={},
+            saved_vision_api_model=None,
+            saved_vision_api_engine=None,
+        )
+
+    def test_set_api_model_options_selects_preferred_default(self):
+        host = self._host(
+            ["gemini-2.5-embedding", "gemini-2.5-flash", "gemini-2.5-pro"]
+        )
+        ModelSelectorMixin._set_api_model_options(host, "generator", "Gemini")
+        self.assertEqual(host.api_model_menu.get(), "gemini-2.5-flash")
+        self.assertEqual(
+            host.generator_selected_models["Gemini"], "gemini-2.5-flash"
+        )
+
+    def test_saved_model_is_kept_over_preferred_default(self):
+        host = self._host(
+            ["gemini-2.5-embedding", "gemini-2.5-flash", "gemini-2.5-pro"]
+        )
+        host.saved_generator_api_model = "gemini-2.5-pro"
+        host.saved_generator_api_engine = "Gemini"
+        ModelSelectorMixin._set_api_model_options(host, "generator", "Gemini")
+        self.assertEqual(host.api_model_menu.get(), "gemini-2.5-pro")
+
+
+class GeminiFetchFastTests(unittest.TestCase):
+    def test_fetch_issues_no_per_model_pings(self):
+        listed = [
+            SimpleNamespace(
+                name="models/gemini-2.5-flash",
+                supported_actions=["generateContent"],
+            ),
+            SimpleNamespace(
+                name="models/gemini-2.5-pro",
+                supported_actions=["generateContent"],
+            ),
+        ]
+
+        def generate_content(**_kwargs):
+            raise AssertionError("per-model ping is not allowed during fetch")
+
+        fake_genai = SimpleNamespace(
+            Client=lambda api_key: SimpleNamespace(
+                models=SimpleNamespace(
+                    list=lambda: list(listed),
+                    generate_content=generate_content,
+                )
+            )
+        )
+        fake_google = SimpleNamespace(genai=fake_genai)
+
+        with patch.dict(
+            "sys.modules", {"google": fake_google, "google.genai": fake_genai}
+        ):
+            models, message = model_catalog.fetch_provider_models("Gemini", "key")
+
+        self.assertIsNone(message)
+        self.assertEqual(models, ["gemini-2.5-flash", "gemini-2.5-pro"])
 
 
 if __name__ == "__main__":

@@ -6,7 +6,10 @@ from promptwriter.config import (
     MODEL_PLACEHOLDER,
     model_cache_key,
 )
-from promptwriter.services.model_catalog import fetch_provider_models
+from promptwriter.services.model_catalog import (
+    fetch_provider_models,
+    preferred_default_model,
+)
 from promptwriter.storage.config_store import load_config, save_config
 
 
@@ -39,7 +42,8 @@ class ModelSelectorMixin:
             return
         model_list = [str(model) for model in models]
         menu.configure(values=model_list)
-        menu.set(model_list[0])
+        default_model = preferred_default_model(model_list)
+        menu.set(default_model)
         if saved_engine == engine:
             if saved_model in model_list:
                 selected_model = saved_model
@@ -50,7 +54,7 @@ class ModelSelectorMixin:
                 self.saved_vision_api_model = None
                 self.saved_vision_api_engine = None
         if selected_model not in model_list:
-            selected_model = model_list[0]
+            selected_model = default_model
         menu.set(selected_model)
         selected_models[engine] = selected_model
 
