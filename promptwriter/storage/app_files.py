@@ -67,8 +67,8 @@ def read_json(path, default_value):
     return value
 
 
-def write_text_atomic(path, content):
-    """Write text to a sibling temp file, then replace the target atomically."""
+def write_bytes_atomic(path, content):
+    """Write bytes to a sibling temp file, then replace the target atomically."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temp_name = tempfile.mkstemp(
@@ -76,7 +76,7 @@ def write_text_atomic(path, content):
     )
     temp_path = Path(temp_name)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="") as data_file:
+        with os.fdopen(fd, "wb") as data_file:
             fd = None
             data_file.write(content)
             data_file.flush()
@@ -97,8 +97,17 @@ def write_text_atomic(path, content):
         raise
 
 
-def write_json(path, value):
+def write_text_atomic(path, content):
+    """Write text to a sibling temp file, then replace the target atomically."""
+    write_bytes_atomic(path, content.encode("utf-8"))
+
+
+def write_json_atomic(path, value):
     write_text_atomic(path, json.dumps(value, indent=2))
+
+
+def write_json(path, value):
+    write_json_atomic(path, value)
 
 
 def _corrupt_backup_path(path):

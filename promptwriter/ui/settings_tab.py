@@ -1,6 +1,7 @@
-import re
+from datetime import datetime
+from pathlib import Path
 import tkinter
-from tkinter import messagebox
+from tkinter import filedialog, messagebox
 from urllib.parse import urlparse
 
 import customtkinter as ctk
@@ -18,24 +19,50 @@ from promptwriter.config import (
 )
 from promptwriter.services.lora import lora_profile_value
 from promptwriter.storage.app_files import read_json_safe, write_json
+from promptwriter.storage.backup_restore import (
+    CATEGORY_API_KEYS,
+    CATEGORY_HISTORY,
+    CATEGORY_LABELS,
+    CATEGORY_ORDER,
+    CATEGORY_SETTINGS,
+    CATEGORY_SYSTEM_PROMPTS,
+    BackupError,
+    export_backup,
+    inspect_backup,
+    restore_backup,
+)
 from promptwriter.storage.config_store import load_config, save_config
 from promptwriter.storage.personal_data_reset import reset_personal_data
 from promptwriter.storage.profile_store import delete_profile, list_profiles
 from promptwriter.ui.model_selector import resolve_saved_engine_models
-
-PROMPT_NAME_PATTERN = re.compile(r"[\w .-]+", flags=re.UNICODE)
-PROMPT_NAME_ERROR = (
-    "Use letters, numbers, spaces, dots, underscores, or hyphens"
+from promptwriter.utils.prompt_names import (
+    PROMPT_NAME_ERROR,
+    PROMPT_NAME_PATTERN,
+    is_valid_prompt_name,
 )
 
 
-def is_valid_prompt_name(model_name):
-    if not isinstance(model_name, str):
-        return False
-    model_name = model_name.strip()
-    if not model_name or model_name in (".", ".."):
-        return False
-    return PROMPT_NAME_PATTERN.fullmatch(model_name) is not None
+def collect_selected_backup_categories(category_vars, available=None):
+    available_categories = set(CATEGORY_ORDER if available is None else available)
+    selected = []
+    for category in CATEGORY_ORDER:
+        if category not in available_categories:
+            continue
+        variable = category_vars.get(category)
+        if variable is not None and bool(variable.get()):
+            selected.append(category)
+    return selected
+
+
+def restore_category_states(available_categories):
+    available = set(available_categories)
+    return {
+        category: {
+            "enabled": category in available,
+            "checked": category in available,
+        }
+        for category in CATEGORY_ORDER
+    }
 
 
 def is_valid_lm_studio_url(url):
@@ -390,8 +417,18 @@ class SettingsTabMixin:
             row=26, column=0, columnspan=2, padx=12, pady=(0, 12), sticky="e"
         )
 
-        ctk.CTkLabel(tab, text="Reset / Delete All Personal Data").grid(
+        ctk.CTkLabel(tab, text="Backup & Restore").grid(
             row=27, column=0, columnspan=2, padx=12, pady=(16, 4), sticky="w"
+        )
+        self._build_backup_export_controls(tab, row=28)
+        self._build_backup_restore_controls(tab, row=29)
+        self.backup_status = ctk.CTkLabel(tab, text="")
+        self.backup_status.grid(
+            row=30, column=0, columnspan=2, padx=12, pady=(0, 8), sticky="e"
+        )
+
+        ctk.CTkLabel(tab, text="Reset / Delete All Personal Data").grid(
+            row=31, column=0, columnspan=2, padx=12, pady=(16, 4), sticky="w"
         )
         self.reset_delete_keys_var = tkinter.BooleanVar(master=self, value=False)
         self.reset_delete_keys_checkbox = ctk.CTkCheckBox(
@@ -400,7 +437,7 @@ class SettingsTabMixin:
             variable=self.reset_delete_keys_var,
         )
         self.reset_delete_keys_checkbox.grid(
-            row=28, column=0, columnspan=2, padx=12, pady=(0, 8), sticky="w"
+            row=32, column=0, columnspan=2, padx=12, pady=(0, 8), sticky="w"
         )
         self._add_tooltip(
             self.reset_delete_keys_checkbox,
@@ -414,13 +451,356 @@ class SettingsTabMixin:
             command=self._confirm_reset_personal_data,
         )
         self.reset_personal_data_button.grid(
-            row=29, column=0, columnspan=2, padx=12, pady=(0, 12), sticky="ew"
+            row=33, column=0, columnspan=2, padx=12, pady=(0, 12), sticky="ew"
         )
         self._add_tooltip(
             self.reset_personal_data_button,
             "Delete local settings, profiles, custom prompts, history, and caches. "
             "The 3 baseline system prompts are kept.",
         )
+
+    def _build_backup_export_controls(self, parent, row):
+        frame = ctk.CTkFrame(parent, fg_color="transparent")
+        frame.grid(
+            row=row, column=0, columnspan=2, padx=12, pady=(0, 8), sticky="ew"
+        )
+        frame.grid_columnconfigure((0, 1), weight=1)
+        ctk.CTkLabel(frame, text="Export backup").grid(
+            row=0, column=0, columnspan=2, pady=(0, 4), sticky="w"
+        )
+        self.backup_export_vars = {}
+        self.backup_export_checkboxes = {}
+        for index, category in enumerate(CATEGORY_ORDER):
+            variable = tkinter.BooleanVar(master=self, value=True)
+            self.backup_export_vars[category] = variable
+            checkbox = ctk.CTkCheckBox(
+                frame,
+                text=CATEGORY_LABELS[category],
+                variable=variable,
+                command=self._sync_export_select_all,
+            )
+            checkbox.grid(
+                row=1 + index // 2,
+                column=index % 2,
+                padx=(0, 8) if index % 2 == 0 else (8, 0),
+                pady=2,
+                sticky="w",
+            )
+            self.backup_export_checkboxes[category] = checkbox
+        self.backup_export_select_all_var = tkinter.BooleanVar(
+            master=self, value=True
+        )
+        self.backup_export_select_all_checkbox = ctk.CTkCheckBox(
+            frame,
+            text="Select All",
+            variable=self.backup_export_select_all_var,
+            command=self._toggle_export_select_all,
+        )
+        self.backup_export_select_all_checkbox.grid(
+            row=3, column=0, padx=(0, 8), pady=(6, 4), sticky="w"
+        )
+        self.export_backup_button = ctk.CTkButton(
+            frame,
+            text="Export Backup...",
+            command=self._export_selected_backup,
+        )
+        self.export_backup_button.grid(
+            row=4, column=0, columnspan=2, pady=(4, 0), sticky="ew"
+        )
+        self._add_tooltip(
+            self.export_backup_button,
+            "Save the selected categories into a single ZIP backup archive.",
+        )
+
+    def _build_backup_restore_controls(self, parent, row):
+        frame = ctk.CTkFrame(parent, fg_color="transparent")
+        frame.grid(
+            row=row, column=0, columnspan=2, padx=12, pady=(0, 4), sticky="ew"
+        )
+        frame.grid_columnconfigure((0, 1), weight=1)
+        ctk.CTkLabel(frame, text="Restore backup").grid(
+            row=0, column=0, columnspan=2, pady=(0, 4), sticky="w"
+        )
+        self.backup_restore_vars = {}
+        self.backup_restore_checkboxes = {}
+        self._restore_available_categories = set()
+        self.backup_restore_archive_path = None
+        for index, category in enumerate(CATEGORY_ORDER):
+            variable = tkinter.BooleanVar(master=self, value=False)
+            self.backup_restore_vars[category] = variable
+            checkbox = ctk.CTkCheckBox(
+                frame,
+                text=CATEGORY_LABELS[category],
+                variable=variable,
+                command=self._sync_restore_select_all,
+            )
+            checkbox.configure(state="disabled")
+            checkbox.grid(
+                row=1 + index // 2,
+                column=index % 2,
+                padx=(0, 8) if index % 2 == 0 else (8, 0),
+                pady=2,
+                sticky="w",
+            )
+            self.backup_restore_checkboxes[category] = checkbox
+        self.backup_restore_select_all_var = tkinter.BooleanVar(
+            master=self, value=False
+        )
+        self.backup_restore_select_all_checkbox = ctk.CTkCheckBox(
+            frame,
+            text="Select All",
+            variable=self.backup_restore_select_all_var,
+            command=self._toggle_restore_select_all,
+        )
+        self.backup_restore_select_all_checkbox.configure(state="disabled")
+        self.backup_restore_select_all_checkbox.grid(
+            row=3, column=0, padx=(0, 8), pady=(6, 4), sticky="w"
+        )
+        self.choose_restore_backup_button = ctk.CTkButton(
+            frame,
+            text="Choose Backup...",
+            command=self._choose_restore_backup,
+        )
+        self.choose_restore_backup_button.grid(
+            row=4, column=0, padx=(0, 6), pady=(4, 0), sticky="ew"
+        )
+        self._add_tooltip(
+            self.choose_restore_backup_button,
+            "Open a PWLP ZIP backup and enable its available categories.",
+        )
+        self.restore_backup_button = ctk.CTkButton(
+            frame,
+            text="Restore Backup",
+            command=self._restore_selected_backup,
+        )
+        self.restore_backup_button.configure(state="disabled")
+        self.restore_backup_button.grid(
+            row=4, column=1, padx=(6, 0), pady=(4, 0), sticky="ew"
+        )
+        self._add_tooltip(
+            self.restore_backup_button,
+            "Restore the checked categories after saving a timestamped backup "
+            "of your current data.",
+        )
+
+    def _sync_export_select_all(self):
+        self.backup_export_select_all_var.set(
+            bool(self.backup_export_vars)
+            and all(
+                bool(variable.get())
+                for variable in self.backup_export_vars.values()
+            )
+        )
+
+    def _toggle_export_select_all(self):
+        value = bool(self.backup_export_select_all_var.get())
+        for variable in self.backup_export_vars.values():
+            variable.set(value)
+
+    def _sync_restore_select_all(self):
+        available = getattr(self, "_restore_available_categories", set())
+        self.backup_restore_select_all_var.set(
+            bool(available)
+            and all(
+                bool(self.backup_restore_vars[category].get())
+                for category in available
+            )
+        )
+
+    def _toggle_restore_select_all(self):
+        value = bool(self.backup_restore_select_all_var.get())
+        for category in getattr(self, "_restore_available_categories", set()):
+            self.backup_restore_vars[category].set(value)
+
+    def _selected_export_categories(self):
+        return collect_selected_backup_categories(self.backup_export_vars)
+
+    def _selected_restore_categories(self):
+        return collect_selected_backup_categories(
+            self.backup_restore_vars,
+            available=getattr(self, "_restore_available_categories", set()),
+        )
+
+    def _clear_restore_archive_selection(self):
+        self.backup_restore_archive_path = None
+        self._restore_available_categories = set()
+        for category, checkbox in self.backup_restore_checkboxes.items():
+            self.backup_restore_vars[category].set(False)
+            checkbox.configure(state="disabled")
+        self.backup_restore_select_all_var.set(False)
+        self.backup_restore_select_all_checkbox.configure(state="disabled")
+        self.restore_backup_button.configure(state="disabled")
+
+    def _set_restore_archive(self, archive_path):
+        info = inspect_backup(archive_path)
+        states = restore_category_states(info["categories"])
+        self.backup_restore_archive_path = archive_path
+        self._restore_available_categories = {
+            category
+            for category, state in states.items()
+            if state["enabled"]
+        }
+        for category, state in states.items():
+            self.backup_restore_vars[category].set(state["checked"])
+            self.backup_restore_checkboxes[category].configure(
+                state="normal" if state["enabled"] else "disabled"
+            )
+        any_available = bool(self._restore_available_categories)
+        self.backup_restore_select_all_var.set(any_available)
+        self.backup_restore_select_all_checkbox.configure(
+            state="normal" if any_available else "disabled"
+        )
+        self.restore_backup_button.configure(
+            state="normal" if any_available else "disabled"
+        )
+        return info
+
+    def _choose_restore_backup(self):
+        path = filedialog.askopenfilename(
+            title="Choose PWLP Backup",
+            filetypes=[("ZIP backup", "*.zip"), ("All files", "*.*")],
+            parent=self,
+        )
+        if not path:
+            return
+        try:
+            info = self._set_restore_archive(path)
+        except (BackupError, OSError) as error:
+            self._clear_restore_archive_selection()
+            self.backup_status.configure(
+                text=f"Could not use backup: {error}", text_color="red"
+            )
+            return
+        category_names = ", ".join(
+            CATEGORY_LABELS[category] for category in info["categories"]
+        )
+        self.backup_status.configure(
+            text=(
+                f"Backup loaded: {Path(path).name} ({category_names}). "
+                "Check categories and click Restore Backup."
+            ),
+            text_color="gray",
+        )
+
+    def _export_selected_backup(self):
+        categories = self._selected_export_categories()
+        if not categories:
+            self.backup_status.configure(
+                text="Select at least one category to export.", text_color="red"
+            )
+            return
+        default_name = (
+            f"PWLP-backup-{datetime.now().strftime('%Y%m%d-%H%M%S')}.zip"
+        )
+        path = filedialog.asksaveasfilename(
+            title="Export PWLP Backup",
+            defaultextension=".zip",
+            initialfile=default_name,
+            filetypes=[("ZIP backup", "*.zip"), ("All files", "*.*")],
+            parent=self,
+        )
+        if not path:
+            return
+        try:
+            summary = export_backup(path, categories=categories)
+        except (BackupError, OSError) as error:
+            self.backup_status.configure(
+                text=f"Could not export backup: {error}", text_color="red"
+            )
+            return
+        self.backup_status.configure(
+            text=f"Backup exported: {Path(summary['path']).name}",
+            text_color="green",
+        )
+
+    def _restore_selected_backup(self):
+        archive_path = self.backup_restore_archive_path
+        if not archive_path:
+            self.backup_status.configure(
+                text="Choose a backup archive first.", text_color="red"
+            )
+            return
+        categories = self._selected_restore_categories()
+        if not categories:
+            self.backup_status.configure(
+                text="Select at least one category to restore.", text_color="red"
+            )
+            return
+        category_lines = "\n".join(
+            f"- {CATEGORY_LABELS[category]}" for category in categories
+        )
+        confirmation = (
+            "Restore the following categories from this backup?\n\n"
+            f"{category_lines}\n\n"
+            "A timestamped backup of your current data will be saved first.\n"
+            "This overwrites the selected categories. Continue?"
+        )
+        if not messagebox.askyesno(
+            "Confirm Restore", confirmation, icon="warning", parent=self
+        ):
+            return
+        try:
+            summary = restore_backup(archive_path, categories=categories)
+        except (BackupError, OSError) as error:
+            self.backup_status.configure(
+                text=f"Could not restore backup: {error}", text_color="red"
+            )
+            return
+        self._apply_backup_restore(categories)
+        self.backup_status.configure(
+            text=(
+                "Restored "
+                + ", ".join(CATEGORY_LABELS[category] for category in categories)
+                + ". Pre-restore backup: "
+                + Path(summary["pre_restore_backup"]).name
+            ),
+            text_color="green",
+        )
+
+    def _apply_backup_restore(self, categories):
+        restored = set(categories)
+        if CATEGORY_SETTINGS in restored:
+            self.config_data = load_config()
+            self.cameras = read_json_safe(CAMERAS_PATH, [])
+            self.lora_profiles = read_json_safe(LORA_PROFILES_PATH, [])
+            for entry in (
+                self.gemini_key_entry,
+                self.groq_key_entry,
+                self.lm_studio_url_entry,
+                self.comfyui_url_entry,
+                self.forge_url_entry,
+            ):
+                entry.delete(0, "end")
+            self._load_settings()
+            self.lora_name_menu.set("")
+            self.lora_trigger_entry.delete(0, "end")
+            self.lora_description_text.delete("1.0", "end")
+            self.lora_status.configure(text="")
+            self.saved_profiles_status.configure(text="")
+            self._refresh_generator_options()
+            self._on_engine_changed(self.engine_menu.get(), sync_profile=True)
+            self._on_image_engine_changed(
+                self.image_engine_menu.get(), sync_profile=True
+            )
+        elif CATEGORY_API_KEYS in restored:
+            self.config_data = load_config()
+            for entry, field in (
+                (self.gemini_key_entry, "gemini_api_key"),
+                (self.groq_key_entry, "groq_api_key"),
+            ):
+                entry.delete(0, "end")
+                value = self.config_data.get(field, "")
+                entry.insert(0, value if isinstance(value, str) else "")
+        if CATEGORY_SYSTEM_PROMPTS in restored:
+            self.prompt_name_menu.set("")
+            self.vision_prompt_name_menu.set("")
+            self.prompt_editor.delete("1.0", "end")
+            self.vision_prompt_editor.delete("1.0", "end")
+            self._refresh_prompt_name_options()
+            self._refresh_generator_options()
+        if CATEGORY_HISTORY in restored:
+            self._refresh_history()
+            self._clear_history_selection()
 
     def _load_lora_profile(self, profile_name):
         profile = next(

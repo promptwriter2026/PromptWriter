@@ -11,6 +11,7 @@ CAMERAS_PATH = DATA_DIR / "cameras.json"
 LORA_PROFILES_PATH = DATA_DIR / "lora_profiles.json"
 MODEL_PROFILES_PATH = DATA_DIR / "model_profiles.json"
 HISTORY_DB_PATH = DATA_DIR / "history.db"
+BACKUPS_DIR = APP_DIR / "backups"
 BASELINE_PROMPTS_DIR = APP_DIR / "defaults"
 BASELINE_PROMPTS = {
     SYSTEM_PROMPTS_DIR: ("single_prompt.txt", "multi_prompt.txt"),

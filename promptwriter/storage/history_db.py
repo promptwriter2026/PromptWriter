@@ -6,27 +6,38 @@ from datetime import datetime
 from promptwriter.config import DATA_DIR, HISTORY_DB_PATH
 
 HISTORY_LIST_LIMIT = 200
+HISTORY_COLUMNS = (
+    "id",
+    "timestamp",
+    "source_tab",
+    "rough_idea",
+    "generated_prompt",
+    "engine",
+    "model",
+    "is_favorite",
+    "image_path",
+    "settings_json",
+)
+HISTORY_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS generations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    timestamp TEXT,
+    source_tab TEXT,
+    rough_idea TEXT,
+    generated_prompt TEXT,
+    engine TEXT,
+    model TEXT,
+    is_favorite INTEGER DEFAULT 0,
+    image_path TEXT,
+    settings_json TEXT
+)
+"""
 
 
 def initialize_history_database():
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     with closing(sqlite3.connect(HISTORY_DB_PATH)) as connection, connection:
-        connection.execute(
-            """
-            CREATE TABLE IF NOT EXISTS generations (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                timestamp TEXT,
-                source_tab TEXT,
-                rough_idea TEXT,
-                generated_prompt TEXT,
-                engine TEXT,
-                model TEXT,
-                is_favorite INTEGER DEFAULT 0,
-                image_path TEXT,
-                settings_json TEXT
-            )
-            """
-        )
+        connection.execute(HISTORY_SCHEMA_SQL)
 
 
 def insert_generation(

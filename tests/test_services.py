@@ -7,6 +7,8 @@ import threading
 import time
 import tkinter
 import unittest
+import warnings
+import zipfile
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -26,6 +28,7 @@ from promptwriter.services import (
 )
 from promptwriter.storage import (
     app_files,
+    backup_restore,
     config_store,
     history_db,
     personal_data_reset,
@@ -67,8 +70,10 @@ from promptwriter.ui.model_selector import (
 from promptwriter.ui.settings_tab import (
     PROMPT_NAME_ERROR,
     SettingsTabMixin,
+    collect_selected_backup_categories,
     is_valid_lm_studio_url,
     is_valid_prompt_name,
+    restore_category_states,
 )
 from promptwriter.ui.help_tab import (
     HELP_GUIDE_TAB,
@@ -5482,6 +5487,1251 @@ class GeminiConnectionReliabilityTests(unittest.TestCase):
         self.assertIn("Gemini API error 502", str(ctx.exception))
         self.assertIn("HTTP 502", str(ctx.exception))
         self.assertEqual(post.call_count, 4)
+
+
+class BackupRestoreTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp_dir.name)
+        self.data_dir = self.root / "data"
+        self.data_dir.mkdir()
+        self.text_dir = self.root / "system_prompts"
+        self.vision_dir = self.root / "system_prompts_vision"
+        self.text_dir.mkdir()
+        self.vision_dir.mkdir()
+        self.backups_dir = self.root / "backups"
+        self.config_path = self.root / "config.json"
+        self.cameras_path = self.data_dir / "cameras.json"
+        self.lora_path = self.data_dir / "lora_profiles.json"
+        self.profiles_path = self.data_dir / "model_profiles.json"
+        self.history_path = self.data_dir / "history.db"
+
+        self.path_patch = patch.multiple(
+            backup_restore,
+            CONFIG_PATH=self.config_path,
+            CAMERAS_PATH=self.cameras_path,
+            LORA_PROFILES_PATH=self.lora_path,
+            MODEL_PROFILES_PATH=self.profiles_path,
+            SYSTEM_PROMPTS_DIR=self.text_dir,
+            VISION_SYSTEM_PROMPTS_DIR=self.vision_dir,
+            HISTORY_DB_PATH=self.history_path,
+            BACKUPS_DIR=self.backups_dir,
+        )
+        self.path_patch.start()
+        self.history_patch = patch.multiple(
+            history_db,
+            HISTORY_DB_PATH=self.history_path,
+            DATA_DIR=self.data_dir,
+        )
+        self.history_patch.start()
+        self._write_fixture()
+
+    def tearDown(self):
+        self.history_patch.stop()
+        self.path_patch.stop()
+        self.temp_dir.cleanup()
+
+    def _write_json(self, path, value):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(value, indent=2), encoding="utf-8")
+
+    def _read_json(self, path):
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    def _write_history(self, rows):
+        self.history_path.parent.mkdir(parents=True, exist_ok=True)
+        for suffix in ("", "-wal", "-shm"):
+            candidate = Path(f"{self.history_path}{suffix}")
+            if candidate.exists():
+                candidate.unlink()
+        connection = sqlite3.connect(str(self.history_path))
+        try:
+            connection.execute(history_db.HISTORY_SCHEMA_SQL)
+            for index, (idea, prompt) in enumerate(rows):
+                connection.execute(
+                    """
+                    INSERT INTO generations (
+                        timestamp, source_tab, rough_idea, generated_prompt,
+                        engine, model, is_favorite, image_path, settings_json
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        f"2026-12-16T00:0{index}:00+00:00",
+                        "generator",
+                        idea,
+                        prompt,
+                        "Gemini",
+                        "gemini-model",
+                        0,
+                        None,
+                        "{}",
+                    ),
+                )
+            connection.commit()
+        finally:
+            connection.close()
+
+    def _history_prompts(self):
+        connection = sqlite3.connect(str(self.history_path))
+        try:
+            return [
+                row[0]
+                for row in connection.execute(
+                    "SELECT generated_prompt FROM generations ORDER BY id"
+                )
+            ]
+        finally:
+            connection.close()
+
+    def _write_fixture(
+        self,
+        engine="Gemini",
+        gemini_key="gem-key",
+        groq_key="groq-key",
+    ):
+        self._write_json(
+            self.config_path,
+            {
+                "gemini_api_key": gemini_key,
+                "groq_api_key": groq_key,
+                "engine": engine,
+                "selected_api_models": {"Gemini": "gemini-model"},
+                "ui_state": {"force_single_line": True},
+                "custom_future_key": {"keep": True},
+            },
+        )
+        self._write_json(self.cameras_path, ["Camera A"])
+        self._write_json(
+            self.lora_path,
+            [{"name": "Hero", "trigger_word": "hero", "description": "desc"}],
+        )
+        self._write_json(
+            self.profiles_path,
+            {
+                "Gemini": {
+                    "gemini-model": {"text": {"temperature": 0.4}}
+                }
+            },
+        )
+        (self.text_dir / "single_prompt.txt").write_text(
+            "source single\n", encoding="utf-8"
+        )
+        (self.text_dir / "CustomPrompt.txt").write_text(
+            "source custom\n", encoding="utf-8"
+        )
+        (self.vision_dir / "image_to_prompt.txt").write_text(
+            "source vision\n", encoding="utf-8"
+        )
+        (self.vision_dir / "CustomVision.txt").write_text(
+            "source custom vision\n", encoding="utf-8"
+        )
+        self._write_history(
+            [("first idea", "first prompt"), ("second idea", "second prompt")]
+        )
+
+    def _manifest(self, categories, **overrides):
+        manifest = {
+            "format": backup_restore.BACKUP_FORMAT,
+            "version": backup_restore.BACKUP_VERSION,
+            "timestamp": "2026-12-16T12:00:00+00:00",
+            "app_version": "test",
+            "categories": list(categories),
+        }
+        manifest.update(overrides)
+        return json.dumps(manifest)
+
+    def _write_zip(self, path, entries):
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            for name, content in entries.items():
+                if isinstance(content, str):
+                    content = content.encode("utf-8")
+                archive.writestr(name, content)
+        return path
+
+    def _assert_invalid_archive(self, entries):
+        archive_path = self._write_zip(
+            self.root / "invalid.zip", entries
+        )
+        with self.assertRaises(backup_restore.BackupError):
+            backup_restore.inspect_backup(archive_path)
+        with self.assertRaises(backup_restore.BackupError):
+            backup_restore.restore_backup(archive_path)
+        self.assertFalse(self.backups_dir.exists())
+
+    def test_export_full_backup_has_clean_layout_and_separate_keys(self):
+        destination = self.root / "full.zip"
+
+        result = backup_restore.export_backup(destination)
+
+        self.assertEqual(
+            result["categories"], list(backup_restore.CATEGORY_ORDER)
+        )
+        self.assertEqual(result["path"], str(destination))
+        self.assertTrue(destination.is_file())
+        with zipfile.ZipFile(destination, "r") as archive:
+            names = sorted(archive.namelist())
+            self.assertEqual(
+                names,
+                sorted(
+                    [
+                        "manifest.json",
+                        "settings/config.json",
+                        "settings/model_profiles.json",
+                        "settings/lora_profiles.json",
+                        "settings/cameras.json",
+                        "api_keys/api_keys.json",
+                        "system_prompts/text/CustomPrompt.txt",
+                        "system_prompts/text/single_prompt.txt",
+                        "system_prompts/vision/CustomVision.txt",
+                        "system_prompts/vision/image_to_prompt.txt",
+                        "history/history.db",
+                    ]
+                ),
+            )
+            manifest = json.loads(archive.read("manifest.json"))
+            settings_config = json.loads(
+                archive.read("settings/config.json")
+            )
+            api_keys = json.loads(archive.read("api_keys/api_keys.json"))
+
+        self.assertEqual(manifest["format"], backup_restore.BACKUP_FORMAT)
+        self.assertEqual(manifest["version"], backup_restore.BACKUP_VERSION)
+        self.assertEqual(
+            manifest["categories"], list(backup_restore.CATEGORY_ORDER)
+        )
+        datetime.fromisoformat(manifest["timestamp"])
+        self.assertEqual(manifest["app_version"], backup_restore.__version__)
+        self.assertNotIn("gemini_api_key", settings_config)
+        self.assertNotIn("groq_api_key", settings_config)
+        self.assertEqual(settings_config["engine"], "Gemini")
+        self.assertEqual(
+            settings_config["custom_future_key"], {"keep": True}
+        )
+        self.assertEqual(
+            api_keys, {"gemini_api_key": "gem-key", "groq_api_key": "groq-key"}
+        )
+        self.assertEqual(
+            self._read_json(self.cameras_path), ["Camera A"]
+        )
+        self.assertEqual(
+            self._read_json(self.profiles_path),
+            {"Gemini": {"gemini-model": {"text": {"temperature": 0.4}}}},
+        )
+
+        info = backup_restore.inspect_backup(destination)
+        self.assertEqual(
+            info["categories"], list(backup_restore.CATEGORY_ORDER)
+        )
+        self.assertEqual(info["version"], backup_restore.BACKUP_VERSION)
+        self.assertEqual(info["timestamp"], manifest["timestamp"])
+        self.assertEqual(info["file_count"], len(names) - 1)
+
+    def test_export_selective_categories_only_includes_selected(self):
+        cases = {
+            backup_restore.CATEGORY_SETTINGS: {
+                "manifest.json",
+                "settings/config.json",
+                "settings/model_profiles.json",
+                "settings/lora_profiles.json",
+                "settings/cameras.json",
+            },
+            backup_restore.CATEGORY_API_KEYS: {
+                "manifest.json",
+                "api_keys/api_keys.json",
+            },
+            backup_restore.CATEGORY_SYSTEM_PROMPTS: {
+                "manifest.json",
+                "system_prompts/text/CustomPrompt.txt",
+                "system_prompts/text/single_prompt.txt",
+                "system_prompts/vision/CustomVision.txt",
+                "system_prompts/vision/image_to_prompt.txt",
+            },
+            backup_restore.CATEGORY_HISTORY: {
+                "manifest.json",
+                "history/history.db",
+            },
+        }
+        for index, (category, expected_names) in enumerate(cases.items()):
+            with self.subTest(category=category):
+                destination = self.root / f"selective-{index}.zip"
+                result = backup_restore.export_backup(
+                    destination, categories=[category]
+                )
+                self.assertEqual(result["categories"], [category])
+                with zipfile.ZipFile(destination, "r") as archive:
+                    self.assertEqual(
+                        set(archive.namelist()), expected_names
+                    )
+                self.assertEqual(
+                    backup_restore.inspect_backup(destination)["categories"],
+                    [category],
+                )
+
+        for bad_categories in ([], ["unknown"], "unknown", 123, [["settings"]]):
+            with self.subTest(bad_categories=bad_categories):
+                with self.assertRaises(backup_restore.BackupError):
+                    backup_restore.export_backup(
+                        self.root / "bad.zip", categories=bad_categories
+                    )
+
+    def test_restore_roundtrip_and_pre_restore_backup(self):
+        archive_path = self.root / "full.zip"
+        backup_restore.export_backup(archive_path)
+
+        self._write_fixture(
+            engine="Groq", gemini_key="current-gem", groq_key="current-groq"
+        )
+        self._write_json(
+            self.config_path,
+            {
+                "gemini_api_key": "current-gem",
+                "groq_api_key": "current-groq",
+                "engine": "Groq",
+                "current_only_key": "keep-me",
+                "custom_future_key": {"keep": False},
+            },
+        )
+        self._write_json(self.cameras_path, ["Current Camera"])
+        self._write_json(self.lora_path, [])
+        self._write_json(self.profiles_path, {})
+        (self.text_dir / "single_prompt.txt").write_text(
+            "current single\n", encoding="utf-8"
+        )
+        (self.text_dir / "CustomPrompt.txt").unlink()
+        (self.text_dir / "Extra.txt").write_text(
+            "current extra\n", encoding="utf-8"
+        )
+        (self.vision_dir / "image_to_prompt.txt").write_text(
+            "current vision\n", encoding="utf-8"
+        )
+        (self.vision_dir / "CustomVision.txt").unlink()
+        self._write_history([("current idea", "current prompt")])
+
+        result = backup_restore.restore_backup(archive_path)
+
+        self.assertEqual(
+            result["categories"], list(backup_restore.CATEGORY_ORDER)
+        )
+        pre_backup = Path(result["pre_restore_backup"])
+        self.assertTrue(pre_backup.is_file())
+        self.assertEqual(pre_backup.parent, self.backups_dir)
+        self.assertTrue(pre_backup.name.startswith("pre-restore-"))
+
+        restored_config = self._read_json(self.config_path)
+        self.assertEqual(restored_config["engine"], "Gemini")
+        self.assertEqual(restored_config["gemini_api_key"], "gem-key")
+        self.assertEqual(restored_config["groq_api_key"], "groq-key")
+        self.assertEqual(
+            restored_config["custom_future_key"], {"keep": True}
+        )
+        self.assertEqual(restored_config["current_only_key"], "keep-me")
+        self.assertEqual(self._read_json(self.cameras_path), ["Camera A"])
+        self.assertEqual(
+            self._read_json(self.lora_path),
+            [{"name": "Hero", "trigger_word": "hero", "description": "desc"}],
+        )
+        self.assertEqual(
+            self._read_json(self.profiles_path),
+            {"Gemini": {"gemini-model": {"text": {"temperature": 0.4}}}},
+        )
+        self.assertEqual(
+            (self.text_dir / "single_prompt.txt").read_text(encoding="utf-8"),
+            "source single\n",
+        )
+        self.assertEqual(
+            (self.text_dir / "CustomPrompt.txt").read_text(encoding="utf-8"),
+            "source custom\n",
+        )
+        self.assertFalse((self.text_dir / "Extra.txt").exists())
+        self.assertEqual(
+            (self.vision_dir / "CustomVision.txt").read_text(encoding="utf-8"),
+            "source custom vision\n",
+        )
+        self.assertEqual(
+            self._history_prompts(), ["first prompt", "second prompt"]
+        )
+
+        with zipfile.ZipFile(pre_backup, "r") as pre_archive:
+            pre_config = json.loads(
+                pre_archive.read("settings/config.json")
+            )
+            pre_keys = json.loads(
+                pre_archive.read("api_keys/api_keys.json")
+            )
+            pre_text_prompts = {
+                name
+                for name in pre_archive.namelist()
+                if name.startswith("system_prompts/text/")
+            }
+        self.assertEqual(pre_config["engine"], "Groq")
+        self.assertEqual(
+            pre_keys,
+            {
+                "gemini_api_key": "current-gem",
+                "groq_api_key": "current-groq",
+            },
+        )
+        self.assertIn("system_prompts/text/Extra.txt", pre_text_prompts)
+        self.assertNotIn(
+            "system_prompts/text/CustomPrompt.txt", pre_text_prompts
+        )
+
+    def test_restore_settings_without_api_keys_preserves_current_keys(self):
+        archive_path = self.root / "full.zip"
+        backup_restore.export_backup(archive_path)
+        self._write_json(
+            self.config_path,
+            {
+                "gemini_api_key": "current-gem",
+                "groq_api_key": "current-groq",
+                "engine": "Groq",
+                "current_only_key": "keep-me",
+            },
+        )
+        self._write_json(self.profiles_path, {})
+        (self.text_dir / "CustomPrompt.txt").write_text(
+            "current custom\n", encoding="utf-8"
+        )
+        self._write_history([("current idea", "current prompt")])
+
+        result = backup_restore.restore_backup(
+            archive_path, categories=[backup_restore.CATEGORY_SETTINGS]
+        )
+
+        self.assertEqual(result["categories"], [backup_restore.CATEGORY_SETTINGS])
+        config = self._read_json(self.config_path)
+        self.assertEqual(config["engine"], "Gemini")
+        self.assertEqual(config["gemini_api_key"], "current-gem")
+        self.assertEqual(config["groq_api_key"], "current-groq")
+        self.assertEqual(config["current_only_key"], "keep-me")
+        self.assertEqual(
+            self._read_json(self.profiles_path),
+            {"Gemini": {"gemini-model": {"text": {"temperature": 0.4}}}},
+        )
+        self.assertEqual(
+            (self.text_dir / "CustomPrompt.txt").read_text(encoding="utf-8"),
+            "current custom\n",
+        )
+        self.assertEqual(self._history_prompts(), ["current prompt"])
+
+    def test_restore_api_keys_only_preserves_settings(self):
+        archive_path = self.root / "full.zip"
+        backup_restore.export_backup(archive_path)
+        self._write_json(
+            self.config_path,
+            {
+                "gemini_api_key": "current-gem",
+                "groq_api_key": "current-groq",
+                "engine": "Groq",
+                "current_only_key": "keep-me",
+            },
+        )
+        self._write_json(self.profiles_path, {})
+        (self.text_dir / "CustomPrompt.txt").write_text(
+            "current custom\n", encoding="utf-8"
+        )
+        self._write_history([("current idea", "current prompt")])
+
+        result = backup_restore.restore_backup(
+            archive_path, categories=[backup_restore.CATEGORY_API_KEYS]
+        )
+
+        self.assertEqual(result["categories"], [backup_restore.CATEGORY_API_KEYS])
+        config = self._read_json(self.config_path)
+        self.assertEqual(config["engine"], "Groq")
+        self.assertEqual(config["gemini_api_key"], "gem-key")
+        self.assertEqual(config["groq_api_key"], "groq-key")
+        self.assertEqual(config["current_only_key"], "keep-me")
+        self.assertEqual(self._read_json(self.profiles_path), {})
+        self.assertEqual(
+            (self.text_dir / "CustomPrompt.txt").read_text(encoding="utf-8"),
+            "current custom\n",
+        )
+        self.assertEqual(self._history_prompts(), ["current prompt"])
+
+    def test_restore_prompts_only_replaces_prompt_sets(self):
+        archive_path = self.root / "full.zip"
+        backup_restore.export_backup(archive_path)
+        self._write_json(
+            self.config_path,
+            {
+                "gemini_api_key": "current-gem",
+                "groq_api_key": "current-groq",
+                "engine": "Groq",
+            },
+        )
+        (self.text_dir / "single_prompt.txt").write_text(
+            "current single\n", encoding="utf-8"
+        )
+        (self.text_dir / "CustomPrompt.txt").unlink()
+        (self.text_dir / "Extra.txt").write_text(
+            "current extra\n", encoding="utf-8"
+        )
+        (self.vision_dir / "CustomVision.txt").unlink()
+        self._write_history([("current idea", "current prompt")])
+
+        result = backup_restore.restore_backup(
+            archive_path, categories=[backup_restore.CATEGORY_SYSTEM_PROMPTS]
+        )
+
+        self.assertEqual(
+            result["categories"], [backup_restore.CATEGORY_SYSTEM_PROMPTS]
+        )
+        self.assertEqual(
+            (self.text_dir / "single_prompt.txt").read_text(encoding="utf-8"),
+            "source single\n",
+        )
+        self.assertEqual(
+            (self.text_dir / "CustomPrompt.txt").read_text(encoding="utf-8"),
+            "source custom\n",
+        )
+        self.assertFalse((self.text_dir / "Extra.txt").exists())
+        self.assertEqual(
+            (self.vision_dir / "CustomVision.txt").read_text(encoding="utf-8"),
+            "source custom vision\n",
+        )
+        self.assertEqual(self._read_json(self.config_path)["engine"], "Groq")
+        self.assertEqual(
+            self._read_json(self.config_path)["gemini_api_key"], "current-gem"
+        )
+        self.assertEqual(self._history_prompts(), ["current prompt"])
+
+    def test_restore_history_only_replaces_database(self):
+        archive_path = self.root / "full.zip"
+        backup_restore.export_backup(archive_path)
+        self._write_json(
+            self.config_path,
+            {
+                "gemini_api_key": "current-gem",
+                "groq_api_key": "current-groq",
+                "engine": "Groq",
+            },
+        )
+        (self.text_dir / "CustomPrompt.txt").write_text(
+            "current custom\n", encoding="utf-8"
+        )
+        self._write_history([("current idea", "current prompt")])
+
+        result = backup_restore.restore_backup(
+            archive_path, categories=[backup_restore.CATEGORY_HISTORY]
+        )
+
+        self.assertEqual(result["categories"], [backup_restore.CATEGORY_HISTORY])
+        self.assertEqual(
+            self._history_prompts(), ["first prompt", "second prompt"]
+        )
+        self.assertEqual(self._read_json(self.config_path)["engine"], "Groq")
+        self.assertEqual(
+            (self.text_dir / "CustomPrompt.txt").read_text(encoding="utf-8"),
+            "current custom\n",
+        )
+
+    def test_restore_settings_sanitizes_api_keys_hidden_in_config(self):
+        archive_path = self._write_zip(
+            self.root / "hidden-keys.zip",
+            {
+                "manifest.json": self._manifest(
+                    [backup_restore.CATEGORY_SETTINGS]
+                ),
+                "settings/config.json": json.dumps(
+                    {
+                        "engine": "Groq",
+                        "gemini_api_key": "ARCHIVE-GEM",
+                        "groq_api_key": "ARCHIVE-GROQ",
+                    }
+                ),
+            },
+        )
+        self._write_json(
+            self.config_path,
+            {
+                "gemini_api_key": "current-gem",
+                "groq_api_key": "current-groq",
+                "engine": "Gemini",
+            },
+        )
+
+        backup_restore.restore_backup(
+            archive_path, categories=[backup_restore.CATEGORY_SETTINGS]
+        )
+
+        config = self._read_json(self.config_path)
+        self.assertEqual(config["engine"], "Groq")
+        self.assertEqual(config["gemini_api_key"], "current-gem")
+        self.assertEqual(config["groq_api_key"], "current-groq")
+
+    def test_archive_path_traversal_and_unsafe_names_rejected(self):
+        unsafe_names = (
+            "../escape.txt",
+            "/absolute.txt",
+            "C:/evil.txt",
+            "C:\\evil.txt",
+            "settings/../../evil.txt",
+            "system_prompts/text/../evil.txt",
+            "\\\\server\\share\\evil.txt",
+            "system_prompts\\text\\prompt.txt",
+        )
+        for index, unsafe_name in enumerate(unsafe_names):
+            with self.subTest(unsafe_name=unsafe_name):
+                archive_path = self._write_zip(
+                    self.root / "archives" / f"unsafe-{index}.zip",
+                    {
+                        "manifest.json": self._manifest(
+                            [backup_restore.CATEGORY_SETTINGS]
+                        ),
+                        "settings/config.json": "{}",
+                        unsafe_name: "evil",
+                    },
+                )
+                with self.assertRaises(backup_restore.BackupError):
+                    backup_restore.inspect_backup(archive_path)
+                with self.assertRaises(backup_restore.BackupError):
+                    backup_restore.restore_backup(archive_path)
+                self.assertFalse((self.root / "escape.txt").exists())
+                self.assertFalse(
+                    (self.root / "archives" / "escape.txt").exists()
+                )
+                self.assertFalse(self.backups_dir.exists())
+
+    def test_manifest_and_archive_structure_validation(self):
+        valid_settings = {"settings/config.json": "{}"}
+        cases = [
+            ("missing manifest", {"settings/config.json": "{}"}),
+            ("empty archive", {}),
+            (
+                "invalid manifest json",
+                {"manifest.json": "{not json"},
+            ),
+            (
+                "non-object manifest",
+                {"manifest.json": "[]"},
+            ),
+            (
+                "wrong format",
+                {
+                    "manifest.json": self._manifest(
+                        [backup_restore.CATEGORY_SETTINGS], format="other"
+                    ),
+                    **valid_settings,
+                },
+            ),
+            (
+                "unsupported version",
+                {
+                    "manifest.json": self._manifest(
+                        [backup_restore.CATEGORY_SETTINGS], version=2
+                    ),
+                    **valid_settings,
+                },
+            ),
+            (
+                "boolean version",
+                {
+                    "manifest.json": self._manifest(
+                        [backup_restore.CATEGORY_SETTINGS], version=True
+                    ),
+                    **valid_settings,
+                },
+            ),
+            (
+                "missing timestamp",
+                {
+                    "manifest.json": self._manifest(
+                        [backup_restore.CATEGORY_SETTINGS], timestamp=""
+                    ),
+                    **valid_settings,
+                },
+            ),
+            (
+                "unknown category",
+                {
+                    "manifest.json": self._manifest(["mystery"]),
+                    **valid_settings,
+                },
+            ),
+            (
+                "duplicate category",
+                {
+                    "manifest.json": self._manifest(
+                        [
+                            backup_restore.CATEGORY_SETTINGS,
+                            backup_restore.CATEGORY_SETTINGS,
+                        ]
+                    ),
+                    **valid_settings,
+                },
+            ),
+            (
+                "empty categories",
+                {
+                    "manifest.json": self._manifest([]),
+                    **valid_settings,
+                },
+            ),
+            (
+                "settings listed without files",
+                {
+                    "manifest.json": self._manifest(
+                        [backup_restore.CATEGORY_SETTINGS]
+                    )
+                },
+            ),
+            (
+                "api keys missing file",
+                {
+                    "manifest.json": self._manifest(
+                        [backup_restore.CATEGORY_API_KEYS]
+                    )
+                },
+            ),
+            (
+                "history missing file",
+                {
+                    "manifest.json": self._manifest(
+                        [backup_restore.CATEGORY_HISTORY]
+                    )
+                },
+            ),
+            (
+                "unexpected file",
+                {
+                    "manifest.json": self._manifest(
+                        [backup_restore.CATEGORY_SETTINGS]
+                    ),
+                    "settings/config.json": "{}",
+                    "settings/extra.json": "{}",
+                },
+            ),
+            (
+                "category not in manifest",
+                {
+                    "manifest.json": self._manifest(
+                        [backup_restore.CATEGORY_SETTINGS]
+                    ),
+                    "settings/config.json": "{}",
+                    "api_keys/api_keys.json": "{}",
+                },
+            ),
+            (
+                "wrong settings json type",
+                {
+                    "manifest.json": self._manifest(
+                        [backup_restore.CATEGORY_SETTINGS]
+                    ),
+                    "settings/config.json": "[]",
+                },
+            ),
+            (
+                "non-text api key",
+                {
+                    "manifest.json": self._manifest(
+                        [backup_restore.CATEGORY_API_KEYS]
+                    ),
+                    "api_keys/api_keys.json": json.dumps(
+                        {"gemini_api_key": 123}
+                    ),
+                },
+            ),
+            (
+                "nested prompt path",
+                {
+                    "manifest.json": self._manifest(
+                        [backup_restore.CATEGORY_SYSTEM_PROMPTS]
+                    ),
+                    "system_prompts/text/nested/prompt.txt": "x",
+                },
+            ),
+            (
+                "invalid prompt name",
+                {
+                    "manifest.json": self._manifest(
+                        [backup_restore.CATEGORY_SYSTEM_PROMPTS]
+                    ),
+                    "system_prompts/text/..txt": "x",
+                },
+            ),
+            (
+                "non-utf8 prompt",
+                {
+                    "manifest.json": self._manifest(
+                        [backup_restore.CATEGORY_SYSTEM_PROMPTS]
+                    ),
+                    "system_prompts/text/prompt.txt": b"\xff\xfe",
+                },
+            ),
+            (
+                "corrupt history",
+                {
+                    "manifest.json": self._manifest(
+                        [backup_restore.CATEGORY_HISTORY]
+                    ),
+                    "history/history.db": b"not a sqlite database",
+                },
+            ),
+        ]
+        for label, entries in cases:
+            with self.subTest(case=label):
+                self._assert_invalid_archive(entries)
+
+    def test_history_archive_requires_generations_schema(self):
+        empty_db = self.root / "empty.sqlite"
+        connection = sqlite3.connect(str(empty_db))
+        try:
+            connection.execute("CREATE TABLE unrelated (id INTEGER)")
+            connection.commit()
+        finally:
+            connection.close()
+        self._assert_invalid_archive(
+            {
+                "manifest.json": self._manifest(
+                    [backup_restore.CATEGORY_HISTORY]
+                ),
+                "history/history.db": empty_db.read_bytes(),
+            }
+        )
+
+        incomplete_db = self.root / "incomplete.sqlite"
+        connection = sqlite3.connect(str(incomplete_db))
+        try:
+            connection.execute(
+                "CREATE TABLE generations (id INTEGER PRIMARY KEY)"
+            )
+            connection.commit()
+        finally:
+            connection.close()
+        self._assert_invalid_archive(
+            {
+                "manifest.json": self._manifest(
+                    [backup_restore.CATEGORY_HISTORY]
+                ),
+                "history/history.db": incomplete_db.read_bytes(),
+            }
+        )
+
+    def test_duplicate_archive_members_rejected(self):
+        archive_path = self.root / "duplicate.zip"
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            with zipfile.ZipFile(archive_path, "w") as archive:
+                archive.writestr(
+                    "manifest.json",
+                    self._manifest(
+                        [backup_restore.CATEGORY_SETTINGS]
+                    ),
+                )
+                archive.writestr("settings/config.json", "{}")
+                archive.writestr("settings/config.json", "{}")
+        with self.assertRaises(backup_restore.BackupError):
+            backup_restore.inspect_backup(archive_path)
+
+    def test_restore_missing_requested_category_rejected(self):
+        archive_path = self.root / "settings-only.zip"
+        backup_restore.export_backup(
+            archive_path, categories=[backup_restore.CATEGORY_SETTINGS]
+        )
+        before = self.config_path.read_bytes()
+
+        with self.assertRaises(backup_restore.BackupError):
+            backup_restore.restore_backup(
+                archive_path, categories=[backup_restore.CATEGORY_HISTORY]
+            )
+        with self.assertRaises(backup_restore.BackupError):
+            backup_restore.restore_backup(
+                archive_path, categories=["unknown"]
+            )
+
+        self.assertEqual(self.config_path.read_bytes(), before)
+        self.assertFalse(self.backups_dir.exists())
+
+    def test_export_missing_files_uses_empty_defaults(self):
+        self.config_path.unlink()
+        self.cameras_path.unlink()
+        self.lora_path.unlink()
+        self.profiles_path.unlink()
+        self.history_path.unlink()
+        for path in list(self.text_dir.glob("*.txt")) + list(
+            self.vision_dir.glob("*.txt")
+        ):
+            path.unlink()
+
+        destination = self.root / "empty-source.zip"
+        result = backup_restore.export_backup(destination)
+
+        self.assertEqual(
+            result["categories"], list(backup_restore.CATEGORY_ORDER)
+        )
+        with zipfile.ZipFile(destination, "r") as archive:
+            settings_config = json.loads(
+                archive.read("settings/config.json")
+            )
+            api_keys = json.loads(archive.read("api_keys/api_keys.json"))
+            names = set(archive.namelist())
+        self.assertEqual(
+            settings_config,
+            {
+                key: value
+                for key, value in backup_restore.DEFAULT_CONFIG.items()
+                if key not in backup_restore.API_KEY_FIELDS
+            },
+        )
+        self.assertEqual(
+            api_keys, {"gemini_api_key": "", "groq_api_key": ""}
+        )
+        with zipfile.ZipFile(destination, "r") as archive:
+            self.assertEqual(
+                json.loads(archive.read("settings/cameras.json")), []
+            )
+        self.assertIn("history/history.db", names)
+
+        backup_restore.restore_backup(
+            destination, categories=[backup_restore.CATEGORY_HISTORY]
+        )
+        self.assertEqual(self._history_prompts(), [])
+
+    def test_export_failure_leaves_destination_and_no_temp_files(self):
+        destination = self.root / "existing.zip"
+        destination.write_bytes(b"old content")
+        with patch.object(
+            backup_restore.os, "replace", side_effect=OSError("replace failed")
+        ):
+            with self.assertRaises(OSError):
+                backup_restore.export_backup(destination)
+
+        self.assertEqual(destination.read_bytes(), b"old content")
+        self.assertEqual(
+            list(self.root.glob(f".{destination.name}.*.tmp")), []
+        )
+
+    def test_pre_restore_backup_collision_gets_unique_name(self):
+        archive_path = self.root / "full.zip"
+        backup_restore.export_backup(archive_path)
+
+        with patch.object(backup_restore, "datetime") as fake_datetime:
+            fake_datetime.now.return_value = datetime(2026, 12, 16, 12, 0, 0)
+            first = backup_restore.restore_backup(
+                archive_path, categories=[backup_restore.CATEGORY_SETTINGS]
+            )
+            second = backup_restore.restore_backup(
+                archive_path, categories=[backup_restore.CATEGORY_SETTINGS]
+            )
+
+        first_path = Path(first["pre_restore_backup"])
+        second_path = Path(second["pre_restore_backup"])
+        self.assertNotEqual(first_path, second_path)
+        self.assertTrue(first_path.is_file())
+        self.assertTrue(second_path.is_file())
+        self.assertEqual(first_path.name, "pre-restore-20261216-120000.zip")
+        self.assertEqual(second_path.name, "pre-restore-20261216-120000-2.zip")
+
+    def test_atomic_helpers_replace_without_temp_files(self):
+        json_path = self.root / "atomic.json"
+        bytes_path = self.root / "atomic.bin"
+        app_files.write_json_atomic(json_path, {"first": 1})
+        app_files.write_json_atomic(json_path, {"second": 2})
+        app_files.write_bytes_atomic(bytes_path, b"one")
+        app_files.write_bytes_atomic(bytes_path, b"two")
+
+        self.assertEqual(json.loads(json_path.read_text(encoding="utf-8")), {"second": 2})
+        self.assertEqual(bytes_path.read_bytes(), b"two")
+        self.assertEqual(list(self.root.glob(".*.tmp")), [])
+
+
+class BackupRestoreUiLogicTests(unittest.TestCase):
+    def _host(self):
+        host = SettingsTabMixin()
+        host.backup_export_vars = {
+            category: _ValueStub(True)
+            for category in backup_restore.CATEGORY_ORDER
+        }
+        host.backup_restore_vars = {
+            category: _ValueStub(False)
+            for category in backup_restore.CATEGORY_ORDER
+        }
+        host.backup_restore_checkboxes = {
+            category: _FakeWidget(state="disabled")
+            for category in backup_restore.CATEGORY_ORDER
+        }
+        host.backup_export_select_all_var = _ValueStub(True)
+        host.backup_restore_select_all_var = _ValueStub(False)
+        host.backup_restore_select_all_checkbox = _FakeWidget(
+            state="disabled"
+        )
+        host.restore_backup_button = _FakeWidget(state="disabled")
+        host.backup_status = _ConfigureRecorder()
+        host.backup_restore_archive_path = None
+        host._restore_available_categories = set()
+        return host
+
+    def test_collect_and_restore_state_helpers(self):
+        category_vars = {
+            category: _ValueStub(category in (
+                backup_restore.CATEGORY_SETTINGS,
+                backup_restore.CATEGORY_HISTORY,
+            ))
+            for category in backup_restore.CATEGORY_ORDER
+        }
+        self.assertEqual(
+            collect_selected_backup_categories(category_vars),
+            [
+                backup_restore.CATEGORY_SETTINGS,
+                backup_restore.CATEGORY_HISTORY,
+            ],
+        )
+        self.assertEqual(
+            collect_selected_backup_categories(
+                category_vars,
+                available=[backup_restore.CATEGORY_HISTORY],
+            ),
+            [backup_restore.CATEGORY_HISTORY],
+        )
+        states = restore_category_states(
+            [
+                backup_restore.CATEGORY_SETTINGS,
+                backup_restore.CATEGORY_API_KEYS,
+            ]
+        )
+        self.assertEqual(
+            states[backup_restore.CATEGORY_SETTINGS],
+            {"enabled": True, "checked": True},
+        )
+        self.assertEqual(
+            states[backup_restore.CATEGORY_SYSTEM_PROMPTS],
+            {"enabled": False, "checked": False},
+        )
+        self.assertEqual(
+            states[backup_restore.CATEGORY_API_KEYS],
+            {"enabled": True, "checked": True},
+        )
+        self.assertEqual(
+            states[backup_restore.CATEGORY_HISTORY],
+            {"enabled": False, "checked": False},
+        )
+
+    def test_set_restore_archive_enables_and_checks_only_present(self):
+        host = self._host()
+        info = {
+            "categories": [
+                backup_restore.CATEGORY_SETTINGS,
+                backup_restore.CATEGORY_HISTORY,
+            ]
+        }
+        with patch.object(
+            settings_tab, "inspect_backup", return_value=info
+        ):
+            returned = host._set_restore_archive("archive.zip")
+
+        self.assertEqual(returned, info)
+        self.assertEqual(host.backup_restore_archive_path, "archive.zip")
+        self.assertEqual(
+            host._restore_available_categories,
+            {
+                backup_restore.CATEGORY_SETTINGS,
+                backup_restore.CATEGORY_HISTORY,
+            },
+        )
+        for category in backup_restore.CATEGORY_ORDER:
+            present = category in (
+                backup_restore.CATEGORY_SETTINGS,
+                backup_restore.CATEGORY_HISTORY,
+            )
+            self.assertEqual(
+                host.backup_restore_vars[category].get(), present, category
+            )
+            self.assertEqual(
+                host.backup_restore_checkboxes[category].options["state"],
+                "normal" if present else "disabled",
+                category,
+            )
+        self.assertTrue(host.backup_restore_select_all_var.get())
+        self.assertEqual(
+            host.backup_restore_select_all_checkbox.options["state"],
+            "normal",
+        )
+        self.assertEqual(host.restore_backup_button.options["state"], "normal")
+        self.assertEqual(
+            host._selected_restore_categories(),
+            [
+                backup_restore.CATEGORY_SETTINGS,
+                backup_restore.CATEGORY_HISTORY,
+            ],
+        )
+
+        host.backup_restore_vars[backup_restore.CATEGORY_HISTORY].set(False)
+        host._sync_restore_select_all()
+        self.assertFalse(host.backup_restore_select_all_var.get())
+        host.backup_restore_select_all_var.set(True)
+        host._toggle_restore_select_all()
+        self.assertTrue(
+            host.backup_restore_vars[backup_restore.CATEGORY_SETTINGS].get()
+        )
+        self.assertTrue(
+            host.backup_restore_vars[backup_restore.CATEGORY_HISTORY].get()
+        )
+        self.assertFalse(
+            host.backup_restore_vars[backup_restore.CATEGORY_API_KEYS].get()
+        )
+
+    def test_export_select_all_toggles_and_export_flow(self):
+        host = self._host()
+        for variable in host.backup_export_vars.values():
+            variable.set(False)
+        host._sync_export_select_all()
+        self.assertFalse(host.backup_export_select_all_var.get())
+        host.backup_export_select_all_var.set(True)
+        host._toggle_export_select_all()
+        self.assertTrue(
+            all(var.get() for var in host.backup_export_vars.values())
+        )
+        self.assertEqual(
+            host._selected_export_categories(),
+            list(backup_restore.CATEGORY_ORDER),
+        )
+
+        with patch.object(
+            settings_tab.filedialog, "asksaveasfilename"
+        ) as ask_save:
+            for variable in host.backup_export_vars.values():
+                variable.set(False)
+            host._export_selected_backup()
+        ask_save.assert_not_called()
+        self.assertIn(
+            "Select at least one category", host.backup_status.options["text"]
+        )
+
+        host.backup_export_vars[backup_restore.CATEGORY_SETTINGS].set(True)
+        with patch.object(
+            settings_tab.filedialog,
+            "asksaveasfilename",
+            return_value="chosen.zip",
+        ), patch.object(
+            settings_tab,
+            "export_backup",
+            return_value={
+                "path": "chosen.zip",
+                "categories": [backup_restore.CATEGORY_SETTINGS],
+                "manifest": {},
+            },
+        ) as export_mock:
+            host._export_selected_backup()
+        self.assertEqual(
+            export_mock.call_args.kwargs["categories"],
+            [backup_restore.CATEGORY_SETTINGS],
+        )
+        self.assertIn("Backup exported: chosen.zip", host.backup_status.options["text"])
+
+    def test_choose_restore_invalid_archive_clears_controls(self):
+        host = self._host()
+        host.backup_restore_archive_path = "old.zip"
+        host._restore_available_categories = {
+            backup_restore.CATEGORY_SETTINGS
+        }
+        host.backup_restore_vars[backup_restore.CATEGORY_SETTINGS].set(True)
+        host.backup_restore_checkboxes[backup_restore.CATEGORY_SETTINGS].configure(
+            state="normal"
+        )
+        host.restore_backup_button.configure(state="normal")
+        with patch.object(
+            settings_tab.filedialog,
+            "askopenfilename",
+            return_value="broken.zip",
+        ), patch.object(
+            settings_tab,
+            "inspect_backup",
+            side_effect=backup_restore.BackupError("bad archive"),
+        ):
+            host._choose_restore_backup()
+
+        self.assertIsNone(host.backup_restore_archive_path)
+        self.assertEqual(host._restore_available_categories, set())
+        for category in backup_restore.CATEGORY_ORDER:
+            self.assertFalse(host.backup_restore_vars[category].get())
+            self.assertEqual(
+                host.backup_restore_checkboxes[category].options["state"],
+                "disabled",
+            )
+        self.assertEqual(
+            host.backup_restore_select_all_checkbox.options["state"],
+            "disabled",
+        )
+        self.assertEqual(host.restore_backup_button.options["state"], "disabled")
+        self.assertIn(
+            "Could not use backup", host.backup_status.options["text"]
+        )
+
+    def test_restore_selected_backup_uses_checked_categories(self):
+        host = self._host()
+        info = {
+            "categories": [
+                backup_restore.CATEGORY_SETTINGS,
+                backup_restore.CATEGORY_SYSTEM_PROMPTS,
+            ]
+        }
+        with patch.object(
+            settings_tab, "inspect_backup", return_value=info
+        ):
+            host._set_restore_archive("archive.zip")
+        host.backup_restore_vars[
+            backup_restore.CATEGORY_SYSTEM_PROMPTS
+        ].set(False)
+        host._sync_restore_select_all()
+        applied = []
+        host._apply_backup_restore = lambda categories: applied.append(
+            list(categories)
+        )
+        with patch.object(
+            settings_tab.messagebox, "askyesno", return_value=True
+        ) as ask_yes_no, patch.object(
+            settings_tab,
+            "restore_backup",
+            return_value={
+                "pre_restore_backup": "/tmp/pre-restore-test.zip",
+                "categories": [backup_restore.CATEGORY_SETTINGS],
+            },
+        ) as restore_mock:
+            host._restore_selected_backup()
+
+        ask_yes_no.assert_called_once()
+        restore_mock.assert_called_once_with(
+            "archive.zip",
+            categories=[backup_restore.CATEGORY_SETTINGS],
+        )
+        self.assertEqual(applied, [[backup_restore.CATEGORY_SETTINGS]])
+        self.assertIn(
+            "pre-restore-test.zip", host.backup_status.options["text"]
+        )
+
+        applied.clear()
+        with patch.object(
+            settings_tab.messagebox, "askyesno", return_value=False
+        ), patch.object(settings_tab, "restore_backup") as restore_mock:
+            host._restore_selected_backup()
+        restore_mock.assert_not_called()
+        self.assertEqual(applied, [])
+
+    def test_apply_restore_updates_api_key_entries_only(self):
+        host = self._host()
+        host.gemini_key_entry = _TextStub("old gem")
+        host.groq_key_entry = _TextStub("old groq")
+        host.config_data = {"route": "old"}
+        with patch.object(
+            settings_tab,
+            "load_config",
+            return_value={
+                "gemini_api_key": "new-gem",
+                "groq_api_key": "new-groq",
+                "engine": "Gemini",
+            },
+        ):
+            host._apply_backup_restore([backup_restore.CATEGORY_API_KEYS])
+
+        self.assertEqual(host.gemini_key_entry.content, "new-gem")
+        self.assertEqual(host.groq_key_entry.content, "new-groq")
+        self.assertEqual(
+            host.config_data["gemini_api_key"], "new-gem"
+        )
 
 
 if __name__ == "__main__":
