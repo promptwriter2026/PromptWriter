@@ -61,6 +61,16 @@ DEFAULT_CONFIG = {
     "generator_model": "",
     "vision_engine": "Gemini",
     "vision_model": "",
+    "generator_selected_models": {
+        "Gemini": "",
+        "Groq": "",
+        LOCAL_ENGINE: "",
+    },
+    "vision_selected_models": {
+        "Gemini": "",
+        "Groq": "",
+        LOCAL_ENGINE: "",
+    },
     "available_models": {
         "Gemini": [],
         "Groq": [],

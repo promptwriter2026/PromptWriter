@@ -14,7 +14,7 @@ from unittest.mock import Mock, patch
 import requests
 import customtkinter as ctk
 
-from promptwriter.config import LOCAL_ENGINE
+from promptwriter.config import LOCAL_ENGINE, MODEL_PLACEHOLDER
 from promptwriter.services import (
     llm_client,
     lm_studio_api,
@@ -30,7 +30,11 @@ from promptwriter.services.prompt_builder import (
 )
 from promptwriter.ui import generator_tab, help_tab
 from promptwriter.ui.generator_tab import GeneratorTabMixin
-from promptwriter.ui.model_selector import ModelSelectorMixin
+from promptwriter.ui.model_selector import (
+    ModelSelectorMixin,
+    build_selection_payload,
+    resolve_saved_engine_models,
+)
 from promptwriter.ui.help_tab import (
     HELP_GUIDE_TAB,
     HELP_LICENSE_TAB,
@@ -2665,6 +2669,293 @@ class DefaultModelSelectionTests(unittest.TestCase):
         host.saved_generator_api_engine = "Gemini"
         ModelSelectorMixin._set_api_model_options(host, "generator", "Gemini")
         self.assertEqual(host.api_model_menu.get(), "gemini-2.5-pro")
+
+
+class EngineModelPersistenceTests(unittest.TestCase):
+    def test_legacy_config_restores_active_generator_and_distinct_vision_model(self):
+        config = {
+            "engine": "Gemini",
+            "selected_api_model": "gemini-3.5-flash",
+            "selected_api_models": {
+                "Gemini": "gemini-3.8-flash",
+                "Groq": "",
+                LOCAL_ENGINE: "",
+            },
+            "generator_engine": "Gemini",
+            "generator_model": "gemini-3.5-flash",
+            "vision_engine": LOCAL_ENGINE,
+            "vision_model": "qwen-vl",
+        }
+        resolved = resolve_saved_engine_models(config)
+        self.assertEqual(resolved["generator_engine"], "Gemini")
+        self.assertEqual(resolved["vision_engine"], LOCAL_ENGINE)
+        self.assertEqual(
+            resolved["generator_selected_models"]["Gemini"], "gemini-3.5-flash"
+        )
+        self.assertEqual(
+            resolved["vision_selected_models"][LOCAL_ENGINE], "qwen-vl"
+        )
+
+    def test_legacy_selected_api_model_used_when_no_models_map(self):
+        config = {
+            "engine": "Gemini",
+            "selected_api_model": "gemini-3.5-flash",
+            "selected_api_models": {},
+        }
+        resolved = resolve_saved_engine_models(config)
+        self.assertEqual(
+            resolved["generator_selected_models"]["Gemini"], "gemini-3.5-flash"
+        )
+        self.assertEqual(
+            resolved["vision_selected_models"]["Gemini"], "gemini-3.5-flash"
+        )
+
+    def test_switching_to_local_preserves_gemini_selection_across_restart(self):
+        config = {
+            "gemini_api_key": "secret",
+            "engine": "Gemini",
+            "selected_api_model": "gemini-3.5-flash",
+            "selected_api_models": {
+                "Gemini": "gemini-3.8-flash",
+                "Groq": "",
+                LOCAL_ENGINE: "",
+            },
+            "generator_engine": "Gemini",
+            "generator_model": "gemini-3.5-flash",
+            "vision_engine": "Gemini",
+            "vision_model": "gemini-3.5-flash-lite",
+        }
+        initial = resolve_saved_engine_models(config)
+        payload = build_selection_payload(
+            "Gemini",
+            initial["generator_selected_models"],
+            "gemini-3.5-flash",
+            "Gemini",
+            initial["vision_selected_models"],
+            "gemini-3.5-flash-lite",
+        )
+        config.update(payload)
+        payload = build_selection_payload(
+            LOCAL_ENGINE,
+            config["generator_selected_models"],
+            "qwen3-local",
+            "Gemini",
+            config["vision_selected_models"],
+            "gemini-3.5-flash-lite",
+        )
+        config.update(payload)
+        self.assertEqual(config["engine"], LOCAL_ENGINE)
+        self.assertEqual(config["generator_model"], "qwen3-local")
+        self.assertEqual(
+            config["selected_api_models"]["Gemini"], "gemini-3.5-flash"
+        )
+
+        restored = resolve_saved_engine_models(config)
+        self.assertEqual(restored["generator_engine"], LOCAL_ENGINE)
+        self.assertEqual(
+            restored["generator_selected_models"]["Gemini"], "gemini-3.5-flash"
+        )
+        self.assertEqual(
+            restored["generator_selected_models"][LOCAL_ENGINE], "qwen3-local"
+        )
+        self.assertNotEqual(
+            restored["generator_selected_models"]["Gemini"], "gemini-3.8-flash"
+        )
+
+    def test_generator_and_vision_maps_do_not_clobber_each_other(self):
+        config = {
+            "engine": "Gemini",
+            "generator_engine": "Gemini",
+            "vision_engine": "Groq",
+            "generator_selected_models": {
+                "Gemini": "gemini-3.5-flash",
+                "Groq": "",
+                LOCAL_ENGINE: "qwen-gen",
+            },
+            "vision_selected_models": {
+                "Gemini": "gemini-3.5-flash-lite",
+                "Groq": "llama-vision",
+                LOCAL_ENGINE: "qwen-vl",
+            },
+        }
+        item = build_selection_payload(
+            "Gemini",
+            config["generator_selected_models"],
+            "gemini-3.5-flash",
+            "Groq",
+            config["vision_selected_models"],
+            "llama-vision",
+        )
+        self.assertEqual(
+            item["generator_selected_models"]["Gemini"], "gemini-3.5-flash"
+        )
+        self.assertEqual(
+            item["vision_selected_models"]["Gemini"], "gemini-3.5-flash-lite"
+        )
+        self.assertEqual(item["selected_api_model"], "gemini-3.5-flash")
+        self.assertEqual(item["vision_model"], "llama-vision")
+        self.assertEqual(item["generator_model"], "gemini-3.5-flash")
+        self.assertEqual(
+            item["vision_selected_models"][LOCAL_ENGINE], "qwen-vl"
+        )
+        self.assertEqual(
+            item["generator_selected_models"][LOCAL_ENGINE], "qwen-gen"
+        )
+
+        restored = resolve_saved_engine_models(item)
+        self.assertEqual(
+            restored["generator_selected_models"]["Gemini"], "gemini-3.5-flash"
+        )
+        self.assertEqual(
+            restored["vision_selected_models"]["Gemini"], "gemini-3.5-flash-lite"
+        )
+        self.assertEqual(
+            restored["vision_selected_models"]["Groq"], "llama-vision"
+        )
+
+    def test_new_per_tab_maps_win_over_stale_legacy_keys(self):
+        config = {
+            "engine": LOCAL_ENGINE,
+            "selected_api_models": {
+                "Gemini": "gemini-3.8-flash",
+                "Groq": "",
+                LOCAL_ENGINE: "qwen-gen",
+            },
+            "generator_engine": LOCAL_ENGINE,
+            "generator_model": "qwen-gen",
+            "vision_engine": "Gemini",
+            "vision_model": "gemini-3.5-flash-lite",
+            "generator_selected_models": {
+                "Gemini": "gemini-3.5-flash",
+                "Groq": "",
+                LOCAL_ENGINE: "qwen-gen",
+            },
+            "vision_selected_models": {
+                "Gemini": "gemini-3.5-flash-lite",
+                "Groq": "",
+                LOCAL_ENGINE: "",
+            },
+        }
+        resolved = resolve_saved_engine_models(config)
+        self.assertEqual(
+            resolved["generator_selected_models"]["Gemini"], "gemini-3.5-flash"
+        )
+        self.assertEqual(
+            resolved["vision_selected_models"]["Gemini"], "gemini-3.5-flash-lite"
+        )
+
+    def test_placeholder_menu_does_not_erase_remembered_model(self):
+        payload = build_selection_payload(
+            "Gemini",
+            {"Gemini": "gemini-3.5-flash"},
+            MODEL_PLACEHOLDER,
+            "Gemini",
+            {"Gemini": "gemini-3.5-flash-lite"},
+            MODEL_PLACEHOLDER,
+        )
+        self.assertEqual(
+            payload["generator_selected_models"]["Gemini"], "gemini-3.5-flash"
+        )
+        self.assertEqual(payload["generator_model"], "gemini-3.5-flash")
+        self.assertEqual(
+            payload["vision_selected_models"]["Gemini"], "gemini-3.5-flash-lite"
+        )
+        self.assertEqual(payload["vision_model"], "gemini-3.5-flash-lite")
+
+        resolved = resolve_saved_engine_models(
+            {
+                "engine": "Gemini",
+                "generator_engine": "Gemini",
+                "generator_model": MODEL_PLACEHOLDER,
+                "generator_selected_models": {"Gemini": "gemini-3.5-flash"},
+            }
+        )
+        self.assertEqual(
+            resolved["generator_selected_models"]["Gemini"], "gemini-3.5-flash"
+        )
+
+    def test_selection_state_payload_syncs_maps_and_handlers_persist(self):
+        host = SimpleNamespace(
+            engine_menu=_MenuRecorder(),
+            api_model_menu=_MenuRecorder(),
+            image_engine_menu=_MenuRecorder(),
+            image_api_model_menu=_MenuRecorder(),
+            generator_selected_models={"Gemini": "gemini-3.5-flash"},
+            vision_selected_models={"Gemini": "gemini-3.5-flash-lite"},
+            config_data={"gemini_api_key": "keep-me"},
+        )
+        host._selection_state_payload = lambda: (
+            ModelSelectorMixin._selection_state_payload(host)
+        )
+        host.engine_menu.set("Gemini")
+        host.api_model_menu.set("gemini-3.5-flash")
+        host.image_engine_menu.set("Gemini")
+        host.image_api_model_menu.set("gemini-3.5-flash-lite")
+        saved = {}
+        with patch(
+            "promptwriter.ui.model_selector.save_config",
+            side_effect=lambda data: saved.update(data),
+        ):
+            result = ModelSelectorMixin._persist_selection_state(host)
+        self.assertTrue(result)
+        self.assertEqual(saved["gemini_api_key"], "keep-me")
+        self.assertEqual(
+            saved["generator_selected_models"]["Gemini"], "gemini-3.5-flash"
+        )
+        self.assertEqual(
+            saved["vision_selected_models"]["Gemini"], "gemini-3.5-flash-lite"
+        )
+        self.assertEqual(host.config_data, saved)
+
+        generator_host = SimpleNamespace(
+            engine_menu=_MenuRecorder(),
+            generator_selected_models={},
+            _refresh_profile=Mock(),
+            _persist_selection_state=Mock(),
+        )
+        generator_host.engine_menu.set("Gemini")
+        ModelSelectorMixin._on_api_model_changed(
+            generator_host, "gemini-3.5-flash"
+        )
+        self.assertEqual(
+            generator_host.generator_selected_models["Gemini"],
+            "gemini-3.5-flash",
+        )
+        generator_host._persist_selection_state.assert_called_once_with()
+
+        image_host = SimpleNamespace(
+            image_engine_menu=_MenuRecorder(),
+            vision_selected_models={},
+            _refresh_profile=Mock(),
+            _persist_selection_state=Mock(),
+        )
+        image_host.image_engine_menu.set("Gemini")
+        ModelSelectorMixin._on_image_api_model_changed(
+            image_host, "gemini-3.5-flash-lite"
+        )
+        self.assertEqual(
+            image_host.vision_selected_models["Gemini"],
+            "gemini-3.5-flash-lite",
+        )
+        image_host._persist_selection_state.assert_called_once_with()
+
+    def test_engine_handlers_persist_selection(self):
+        for handler, changed in (
+            ("_on_generator_engine_selected", "_on_engine_changed"),
+            ("_on_image_engine_selected", "_on_image_engine_changed"),
+        ):
+            host = SimpleNamespace(
+                _refresh_profile=Mock(),
+                update_engine_color=Mock(),
+                _persist_selection_state=Mock(),
+            )
+            setattr(host, changed, Mock())
+            getattr(ModelSelectorMixin, handler)(host, LOCAL_ENGINE)
+            getattr(host, changed).assert_called_once_with(
+                LOCAL_ENGINE, sync_profile=True
+            )
+            host.update_engine_color.assert_called_once_with()
+            host._persist_selection_state.assert_called_once_with()
 
 
 class GeminiFetchFastTests(unittest.TestCase):

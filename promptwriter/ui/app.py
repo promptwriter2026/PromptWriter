@@ -11,6 +11,7 @@ from promptwriter.config import (
     APP_ICON_PATH,
     CAMERAS_PATH,
     LORA_PROFILES_PATH,
+    MODEL_PLACEHOLDER,
     SYSTEM_PROMPTS_DIR,
     VISION_SYSTEM_PROMPTS_DIR,
 )
@@ -224,12 +225,19 @@ class PromptGeneratorApp(
             else:
                 self.lora_name_menu.set("")
 
+    def _selected_model_value(self, menu):
+        value = menu.get()
+        if not isinstance(value, str):
+            return ""
+        value = value.strip()
+        return "" if value == MODEL_PLACEHOLDER else value
+
     def _collect_ui_state(self):
         return {
             "force_single_line": bool(self.force_single_line_var.get()),
             "generator": {
                 "engine": self.engine_menu.get(),
-                "api_model": self.api_model_menu.get(),
+                "api_model": self._selected_model_value(self.api_model_menu),
                 "target_model": self.model_menu.get(),
                 "camera": self.camera_menu.get(),
                 "generator_lora": self.lora_menu.get(),
@@ -237,7 +245,9 @@ class PromptGeneratorApp(
             },
             "image_prompt": {
                 "engine": self.image_engine_menu.get(),
-                "api_model": self.image_api_model_menu.get(),
+                "api_model": self._selected_model_value(
+                    self.image_api_model_menu
+                ),
                 "target_model": self.image_target_model_menu.get(),
                 "vision_lora": self.image_lora_menu.get(),
                 "temperature": self.vision_temp_var.get(),
@@ -246,6 +256,7 @@ class PromptGeneratorApp(
 
     def save_ui_state(self):
         config_data = dict(self.config_data)
+        config_data.update(self._selection_state_payload())
         config_data["ui_state"] = self._collect_ui_state()
         try:
             save_config(config_data)
@@ -328,12 +339,20 @@ class PromptGeneratorApp(
         generator_engine = self.engine_menu.get()
         image_engine = self.image_engine_menu.get()
         generator_api_model = generator_state.get("api_model")
-        if isinstance(generator_api_model, str) and generator_api_model:
+        if (
+            isinstance(generator_api_model, str)
+            and generator_api_model
+            and generator_api_model != MODEL_PLACEHOLDER
+        ):
             self.saved_generator_api_model = generator_api_model
             self.saved_generator_api_engine = generator_engine
             self.generator_selected_models[generator_engine] = generator_api_model
         vision_api_model = image_state.get("api_model")
-        if isinstance(vision_api_model, str) and vision_api_model:
+        if (
+            isinstance(vision_api_model, str)
+            and vision_api_model
+            and vision_api_model != MODEL_PLACEHOLDER
+        ):
             self.saved_vision_api_model = vision_api_model
             self.saved_vision_api_engine = image_engine
             self.vision_selected_models[image_engine] = vision_api_model

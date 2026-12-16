@@ -12,7 +12,6 @@ from promptwriter.config import (
     DEFAULT_LM_STUDIO_BASE_URL,
     LLM_ENGINES,
     LORA_PROFILES_PATH,
-    MODEL_PLACEHOLDER,
     SYSTEM_PROMPTS_DIR,
     VISION_SYSTEM_PROMPTS_DIR,
     model_cache_key,
@@ -22,6 +21,7 @@ from promptwriter.storage.app_files import read_json
 from promptwriter.storage.config_store import load_config, save_config
 from promptwriter.storage.personal_data_reset import reset_personal_data
 from promptwriter.storage.profile_store import delete_profile, list_profiles
+from promptwriter.ui.model_selector import resolve_saved_engine_models
 
 
 class SettingsTabMixin:
@@ -531,9 +531,6 @@ class SettingsTabMixin:
             forge_url = DEFAULT_FORGE_BASE_URL
         self.forge_url_entry.insert(0, forge_url.strip())
         self._refresh_saved_profiles()
-        legacy_engine = self.config_data.get("engine", "Gemini")
-        if legacy_engine not in LLM_ENGINES:
-            legacy_engine = "Gemini"
         saved_available_models = self.config_data.get("available_models", {})
         if not isinstance(saved_available_models, dict):
             saved_available_models = {}
@@ -547,43 +544,11 @@ class SettingsTabMixin:
                 if isinstance(models, list)
                 else []
             )
-        selected_models = self.config_data.get("selected_api_models", {})
-        if not isinstance(selected_models, dict):
-            selected_models = {}
-        legacy_selected_model = self.config_data.get("selected_api_model", "")
-
-        generator_engine = self.config_data.get("generator_engine", legacy_engine)
-        if generator_engine not in LLM_ENGINES:
-            generator_engine = legacy_engine
-        vision_engine = self.config_data.get("vision_engine", legacy_engine)
-        if vision_engine not in LLM_ENGINES:
-            vision_engine = legacy_engine
-
-        self.generator_selected_models = {
-            provider: (
-                selected_models.get(provider, "")
-                if isinstance(selected_models.get(provider, ""), str)
-                else ""
-            )
-            for provider in LLM_ENGINES
-        }
-        self.vision_selected_models = self.generator_selected_models.copy()
-        generator_model = self.config_data.get(
-            "generator_model",
-            self.generator_selected_models.get(generator_engine)
-            or (legacy_selected_model if generator_engine == legacy_engine else ""),
-        )
-        vision_model = self.config_data.get(
-            "vision_model",
-            self.vision_selected_models.get(vision_engine)
-            or (legacy_selected_model if vision_engine == legacy_engine else ""),
-        )
-        self.generator_selected_models[generator_engine] = (
-            generator_model if isinstance(generator_model, str) else ""
-        )
-        self.vision_selected_models[vision_engine] = (
-            vision_model if isinstance(vision_model, str) else ""
-        )
+        resolved = resolve_saved_engine_models(self.config_data)
+        generator_engine = resolved["generator_engine"]
+        vision_engine = resolved["vision_engine"]
+        self.generator_selected_models = resolved["generator_selected_models"]
+        self.vision_selected_models = resolved["vision_selected_models"]
 
         self.engine_menu.set(generator_engine)
         self.image_engine_menu.set(vision_engine)
@@ -591,21 +556,11 @@ class SettingsTabMixin:
         self._set_api_model_options("vision", vision_engine)
 
     def _save_settings(self):
-        generator_engine = self.engine_menu.get()
-        generator_model = self.api_model_menu.get()
-        if generator_model == MODEL_PLACEHOLDER:
-            generator_model = ""
-        vision_engine = self.image_engine_menu.get()
-        vision_model = self.image_api_model_menu.get()
-        if vision_model == MODEL_PLACEHOLDER:
-            vision_model = ""
-        self.generator_selected_models[generator_engine] = generator_model
-        self.vision_selected_models[vision_engine] = vision_model
-
-        legacy_selected_models = {
-            provider: self.generator_selected_models.get(provider, "")
-            for provider in LLM_ENGINES
-        }
+        selection = self._selection_state_payload()
+        generator_engine = selection["generator_engine"]
+        generator_model = selection["generator_model"]
+        vision_engine = selection["vision_engine"]
+        vision_model = selection["vision_model"]
         base_url = self.lm_studio_url_entry.get().strip()
         if not base_url:
             base_url = DEFAULT_LM_STUDIO_BASE_URL
@@ -619,13 +574,15 @@ class SettingsTabMixin:
             "lm_studio_base_url": base_url,
             "comfyui_base_url": comfyui_url,
             "forge_base_url": forge_url,
-            "engine": generator_engine,
-            "selected_api_model": generator_model,
-            "selected_api_models": legacy_selected_models,
+            "engine": selection["engine"],
+            "selected_api_model": selection["selected_api_model"],
+            "selected_api_models": selection["selected_api_models"],
             "generator_engine": generator_engine,
             "generator_model": generator_model,
             "vision_engine": vision_engine,
             "vision_model": vision_model,
+            "generator_selected_models": selection["generator_selected_models"],
+            "vision_selected_models": selection["vision_selected_models"],
             "ui_state": self._collect_ui_state(),
             "available_models": {
                 provider: models
