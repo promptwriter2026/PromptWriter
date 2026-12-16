@@ -26,6 +26,9 @@ from promptwriter.storage.backup_restore import (
     CATEGORY_ORDER,
     CATEGORY_SETTINGS,
     CATEGORY_SYSTEM_PROMPTS,
+    RESTORE_MODE_MERGE,
+    RESTORE_MODE_REPLACE,
+    RESTORE_MODES,
     BackupError,
     export_backup,
     inspect_backup,
@@ -63,6 +66,50 @@ def restore_category_states(available_categories):
         }
         for category in CATEGORY_ORDER
     }
+
+
+def restore_mode_applies(categories):
+    return any(
+        category in (CATEGORY_HISTORY, CATEGORY_SYSTEM_PROMPTS)
+        for category in categories
+    )
+
+
+def build_restore_confirmation(categories, mode=RESTORE_MODE_REPLACE):
+    merge_mode = mode == RESTORE_MODE_MERGE
+    lines = [
+        "Restore the following categories from this backup?",
+        "",
+    ]
+    for category in categories:
+        if category == CATEGORY_HISTORY:
+            action = (
+                "merge backup entries into current history; existing rows are kept"
+                if merge_mode
+                else "replace current history with the backup history"
+            )
+        elif category == CATEGORY_SYSTEM_PROMPTS:
+            action = (
+                "merge backup prompts; existing files are kept, same-named "
+                "prompt files keep the existing version, and missing prompts are added"
+                if merge_mode
+                else "replace current prompts; prompt files not in the backup are removed"
+            )
+        elif category == CATEGORY_SETTINGS:
+            action = "restore saved settings and profiles from the backup"
+        elif category == CATEGORY_API_KEYS:
+            action = "overlay API keys from the backup"
+        else:
+            action = "restore from the backup"
+        lines.append(f"- {CATEGORY_LABELS[category]}: {action}.")
+    lines.extend(
+        [
+            "",
+            "A timestamped backup of your current data will be saved first.",
+            "Continue?",
+        ]
+    )
+    return "\n".join(lines)
 
 
 def is_valid_lm_studio_url(url):
@@ -532,7 +579,7 @@ class SettingsTabMixin:
                 frame,
                 text=CATEGORY_LABELS[category],
                 variable=variable,
-                command=self._sync_restore_select_all,
+                command=self._on_restore_category_toggled,
             )
             checkbox.configure(state="disabled")
             checkbox.grid(
@@ -543,6 +590,51 @@ class SettingsTabMixin:
                 sticky="w",
             )
             self.backup_restore_checkboxes[category] = checkbox
+        ctk.CTkLabel(frame, text="Restore mode (History / System Prompts)").grid(
+            row=3, column=0, columnspan=2, pady=(6, 2), sticky="w"
+        )
+        self.backup_restore_mode_var = tkinter.StringVar(
+            master=self, value=RESTORE_MODE_REPLACE
+        )
+        self.backup_restore_replace_radio = ctk.CTkRadioButton(
+            frame,
+            text="Replace",
+            variable=self.backup_restore_mode_var,
+            value=RESTORE_MODE_REPLACE,
+        )
+        self.backup_restore_replace_radio.grid(
+            row=4, column=0, padx=(0, 8), pady=2, sticky="w"
+        )
+        self.backup_restore_replace_radio.configure(state="disabled")
+        self._add_tooltip(
+            self.backup_restore_replace_radio,
+            "Replace current History and/or System Prompts with the backup contents.",
+        )
+        self.backup_restore_merge_radio = ctk.CTkRadioButton(
+            frame,
+            text="Merge",
+            variable=self.backup_restore_mode_var,
+            value=RESTORE_MODE_MERGE,
+        )
+        self.backup_restore_merge_radio.grid(
+            row=4, column=1, padx=(8, 0), pady=2, sticky="w"
+        )
+        self.backup_restore_merge_radio.configure(state="disabled")
+        self._add_tooltip(
+            self.backup_restore_merge_radio,
+            "Keep existing History entries and prompt files; add only missing "
+            "backup entries. Same-named prompt files keep the existing version.",
+        )
+        self.backup_restore_mode_hint = ctk.CTkLabel(
+            frame,
+            text="Select History or System Prompts to choose Replace or Merge.",
+            wraplength=560,
+            justify="left",
+            anchor="w",
+        )
+        self.backup_restore_mode_hint.grid(
+            row=5, column=0, columnspan=2, pady=(0, 2), sticky="w"
+        )
         self.backup_restore_select_all_var = tkinter.BooleanVar(
             master=self, value=False
         )
@@ -554,7 +646,7 @@ class SettingsTabMixin:
         )
         self.backup_restore_select_all_checkbox.configure(state="disabled")
         self.backup_restore_select_all_checkbox.grid(
-            row=3, column=0, padx=(0, 8), pady=(6, 4), sticky="w"
+            row=6, column=0, padx=(0, 8), pady=(6, 4), sticky="w"
         )
         self.choose_restore_backup_button = ctk.CTkButton(
             frame,
@@ -562,7 +654,7 @@ class SettingsTabMixin:
             command=self._choose_restore_backup,
         )
         self.choose_restore_backup_button.grid(
-            row=4, column=0, padx=(0, 6), pady=(4, 0), sticky="ew"
+            row=7, column=0, padx=(0, 6), pady=(4, 0), sticky="ew"
         )
         self._add_tooltip(
             self.choose_restore_backup_button,
@@ -575,7 +667,7 @@ class SettingsTabMixin:
         )
         self.restore_backup_button.configure(state="disabled")
         self.restore_backup_button.grid(
-            row=4, column=1, padx=(6, 0), pady=(4, 0), sticky="ew"
+            row=7, column=1, padx=(6, 0), pady=(4, 0), sticky="ew"
         )
         self._add_tooltip(
             self.restore_backup_button,
@@ -607,10 +699,29 @@ class SettingsTabMixin:
             )
         )
 
+    def _on_restore_category_toggled(self):
+        self._sync_restore_select_all()
+        self._sync_restore_mode_state()
+
+    def _sync_restore_mode_state(self):
+        applies = restore_mode_applies(self._selected_restore_categories())
+        state = "normal" if applies else "disabled"
+        self.backup_restore_replace_radio.configure(state=state)
+        self.backup_restore_merge_radio.configure(state=state)
+        if applies:
+            hint = (
+                "Merge keeps existing history rows and prompt files; "
+                "same-named prompt files keep the existing file."
+            )
+        else:
+            hint = "Select History or System Prompts to choose Replace or Merge."
+        self.backup_restore_mode_hint.configure(text=hint)
+
     def _toggle_restore_select_all(self):
         value = bool(self.backup_restore_select_all_var.get())
         for category in getattr(self, "_restore_available_categories", set()):
             self.backup_restore_vars[category].set(value)
+        self._sync_restore_mode_state()
 
     def _selected_export_categories(self):
         return collect_selected_backup_categories(self.backup_export_vars)
@@ -627,9 +738,11 @@ class SettingsTabMixin:
         for category, checkbox in self.backup_restore_checkboxes.items():
             self.backup_restore_vars[category].set(False)
             checkbox.configure(state="disabled")
+        self.backup_restore_mode_var.set(RESTORE_MODE_REPLACE)
         self.backup_restore_select_all_var.set(False)
         self.backup_restore_select_all_checkbox.configure(state="disabled")
         self.restore_backup_button.configure(state="disabled")
+        self._sync_restore_mode_state()
 
     def _set_restore_archive(self, archive_path):
         info = inspect_backup(archive_path)
@@ -646,6 +759,7 @@ class SettingsTabMixin:
                 state="normal" if state["enabled"] else "disabled"
             )
         any_available = bool(self._restore_available_categories)
+        self.backup_restore_mode_var.set(RESTORE_MODE_REPLACE)
         self.backup_restore_select_all_var.set(any_available)
         self.backup_restore_select_all_checkbox.configure(
             state="normal" if any_available else "disabled"
@@ -653,6 +767,7 @@ class SettingsTabMixin:
         self.restore_backup_button.configure(
             state="normal" if any_available else "disabled"
         )
+        self._sync_restore_mode_state()
         return info
 
     def _choose_restore_backup(self):
@@ -726,31 +841,35 @@ class SettingsTabMixin:
                 text="Select at least one category to restore.", text_color="red"
             )
             return
-        category_lines = "\n".join(
-            f"- {CATEGORY_LABELS[category]}" for category in categories
-        )
-        confirmation = (
-            "Restore the following categories from this backup?\n\n"
-            f"{category_lines}\n\n"
-            "A timestamped backup of your current data will be saved first.\n"
-            "This overwrites the selected categories. Continue?"
-        )
+        mode = self.backup_restore_mode_var.get()
+        if mode not in RESTORE_MODES:
+            mode = RESTORE_MODE_REPLACE
+        confirmation = build_restore_confirmation(categories, mode)
         if not messagebox.askyesno(
             "Confirm Restore", confirmation, icon="warning", parent=self
         ):
             return
         try:
-            summary = restore_backup(archive_path, categories=categories)
+            summary = restore_backup(
+                archive_path, categories=categories, mode=mode
+            )
         except (BackupError, OSError) as error:
             self.backup_status.configure(
                 text=f"Could not restore backup: {error}", text_color="red"
             )
             return
         self._apply_backup_restore(categories)
+        mode_note = (
+            " (Merge mode)"
+            if mode == RESTORE_MODE_MERGE
+            and restore_mode_applies(categories)
+            else ""
+        )
         self.backup_status.configure(
             text=(
                 "Restored "
                 + ", ".join(CATEGORY_LABELS[category] for category in categories)
+                + mode_note
                 + ". Pre-restore backup: "
                 + Path(summary["pre_restore_backup"]).name
             ),

@@ -2198,6 +2198,49 @@ class HelpContentTests(unittest.TestCase):
         links = [value for tag, value in LICENSE_ENTRIES if tag == "link"]
         self.assertIn(("Ko-fi", KOFI_URL), links)
 
+    def test_guide_entries_cover_backup_restore_and_restore_modes(self):
+        entries = HelpTabMixin._help_guide_entries(None)
+        text = " ".join(
+            value if isinstance(value, str) else value[1]
+            for _, value in entries
+        )
+        for phrase in (
+            "Backup & Restore",
+            "Settings & Model Profiles",
+            "System Prompts",
+            "API Keys",
+            "History",
+            "Select All",
+            "Export Backup...",
+            "Choose Backup...",
+            "Restore Backup",
+            "backups/",
+            "pre-restore-...zip",
+            "Restore mode (History / System Prompts)",
+            "Replace overwrites those categories with the backup",
+            "Merge keeps existing History rows and prompt files",
+            "keeps the existing version of same-named prompt files",
+        ):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, text)
+
+    def test_guide_entries_cover_cancellation_and_current_labels(self):
+        entries = HelpTabMixin._help_guide_entries(None)
+        text = " ".join(
+            value if isinstance(value, str) else value[1]
+            for _, value in entries
+        )
+        for phrase in (
+            "button changes to Stop to cancel",
+            "button changes to Stop while generating",
+            "ComfyUI base URL (VRAM unload)",
+            "Forge Neo base URL (VRAM unload)",
+            "click Add Camera",
+            "Also delete saved API keys",
+        ):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, text)
+
 
 class ReleaseFilesTests(unittest.TestCase):
     root = Path(__file__).resolve().parent.parent
@@ -5538,16 +5581,17 @@ class BackupRestoreTests(unittest.TestCase):
     def _read_json(self, path):
         return json.loads(path.read_text(encoding="utf-8"))
 
-    def _write_history(self, rows):
-        self.history_path.parent.mkdir(parents=True, exist_ok=True)
+    def _write_history_rows(self, rows, path=None):
+        path = self.history_path if path is None else Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
         for suffix in ("", "-wal", "-shm"):
-            candidate = Path(f"{self.history_path}{suffix}")
+            candidate = Path(f"{path}{suffix}")
             if candidate.exists():
                 candidate.unlink()
-        connection = sqlite3.connect(str(self.history_path))
+        connection = sqlite3.connect(str(path))
         try:
             connection.execute(history_db.HISTORY_SCHEMA_SQL)
-            for index, (idea, prompt) in enumerate(rows):
+            for row in rows:
                 connection.execute(
                     """
                     INSERT INTO generations (
@@ -5556,33 +5600,48 @@ class BackupRestoreTests(unittest.TestCase):
                     )
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (
-                        f"2026-12-16T00:0{index}:00+00:00",
-                        "generator",
-                        idea,
-                        prompt,
-                        "Gemini",
-                        "gemini-model",
-                        0,
-                        None,
-                        "{}",
-                    ),
+                    row,
                 )
             connection.commit()
         finally:
             connection.close()
 
-    def _history_prompts(self):
-        connection = sqlite3.connect(str(self.history_path))
-        try:
-            return [
-                row[0]
-                for row in connection.execute(
-                    "SELECT generated_prompt FROM generations ORDER BY id"
+    def _write_history(self, rows):
+        self._write_history_rows(
+            [
+                (
+                    f"2026-12-16T00:0{index}:00+00:00",
+                    "generator",
+                    idea,
+                    prompt,
+                    "Gemini",
+                    "gemini-model",
+                    0,
+                    None,
+                    "{}",
                 )
+                for index, (idea, prompt) in enumerate(rows)
             ]
+        )
+
+    def _read_history_rows(self, path=None):
+        path = self.history_path if path is None else Path(path)
+        connection = sqlite3.connect(str(path))
+        try:
+            return connection.execute(
+                """
+                SELECT
+                    id, timestamp, source_tab, rough_idea, generated_prompt,
+                    engine, model, is_favorite, image_path, settings_json
+                FROM generations
+                ORDER BY id
+                """
+            ).fetchall()
         finally:
             connection.close()
+
+    def _history_prompts(self):
+        return [row[4] for row in self._read_history_rows()]
 
     def _write_fixture(
         self,
@@ -5977,6 +6036,7 @@ class BackupRestoreTests(unittest.TestCase):
             archive_path, categories=[backup_restore.CATEGORY_SYSTEM_PROMPTS]
         )
 
+        self.assertEqual(result["mode"], backup_restore.RESTORE_MODE_REPLACE)
         self.assertEqual(
             result["categories"], [backup_restore.CATEGORY_SYSTEM_PROMPTS]
         )
@@ -6019,6 +6079,7 @@ class BackupRestoreTests(unittest.TestCase):
             archive_path, categories=[backup_restore.CATEGORY_HISTORY]
         )
 
+        self.assertEqual(result["mode"], backup_restore.RESTORE_MODE_REPLACE)
         self.assertEqual(result["categories"], [backup_restore.CATEGORY_HISTORY])
         self.assertEqual(
             self._history_prompts(), ["first prompt", "second prompt"]
@@ -6028,6 +6089,203 @@ class BackupRestoreTests(unittest.TestCase):
             (self.text_dir / "CustomPrompt.txt").read_text(encoding="utf-8"),
             "current custom\n",
         )
+
+    def test_restore_history_merge_keeps_existing_and_deduplicates(self):
+        shared_row = (
+            "2026-12-16T00:00:00+00:00",
+            "generator",
+            "shared idea",
+            "shared prompt",
+            "Gemini",
+            "gemini-model",
+            1,
+            None,
+            '{"temperature": 0.4}',
+        )
+        backup_extra_row = (
+            "2026-12-16T00:05:00+00:00",
+            "image_to_prompt",
+            "backup extra idea",
+            "backup extra prompt",
+            "Groq",
+            "groq-model",
+            0,
+            None,
+            "{}",
+        )
+        self._write_history_rows(
+            [shared_row, shared_row, backup_extra_row]
+        )
+        archive_path = self.root / "history-backup.zip"
+        backup_restore.export_backup(
+            archive_path, categories=[backup_restore.CATEGORY_HISTORY]
+        )
+
+        newer_row = (
+            "2026-12-16T01:00:00+00:00",
+            "generator",
+            "newer idea",
+            "newer prompt",
+            "Gemini",
+            "gemini-model",
+            0,
+            None,
+            "{}",
+        )
+        self._write_history_rows([newer_row, shared_row])
+        result = backup_restore.restore_backup(
+            archive_path,
+            categories=[backup_restore.CATEGORY_HISTORY],
+            mode=backup_restore.RESTORE_MODE_MERGE,
+        )
+
+        self.assertEqual(result["mode"], backup_restore.RESTORE_MODE_MERGE)
+        rows = self._read_history_rows()
+        self.assertEqual([row[0] for row in rows], [1, 2, 3])
+        self.assertEqual(
+            [row[4] for row in rows],
+            ["newer prompt", "shared prompt", "backup extra prompt"],
+        )
+        self.assertEqual(rows[1][1:], shared_row)
+        self.assertEqual(rows[2][1:], backup_extra_row)
+
+        pre_archive = Path(result["pre_restore_backup"])
+        with zipfile.ZipFile(pre_archive, "r") as archive:
+            pre_history = self.root / "pre-merge-history.db"
+            pre_history.write_bytes(archive.read("history/history.db"))
+        self.assertEqual(
+            [row[4] for row in self._read_history_rows(pre_history)],
+            ["newer prompt", "shared prompt"],
+        )
+
+    def test_restore_history_merge_creates_missing_database(self):
+        archive_path = self.root / "history-backup.zip"
+        backup_restore.export_backup(
+            archive_path, categories=[backup_restore.CATEGORY_HISTORY]
+        )
+        self.history_path.unlink()
+
+        result = backup_restore.restore_backup(
+            archive_path,
+            categories=[backup_restore.CATEGORY_HISTORY],
+            mode=backup_restore.RESTORE_MODE_MERGE,
+        )
+
+        self.assertEqual(result["mode"], backup_restore.RESTORE_MODE_MERGE)
+        self.assertEqual(
+            self._history_prompts(), ["first prompt", "second prompt"]
+        )
+
+    def test_restore_prompts_merge_keeps_existing_and_adds_missing(self):
+        archive_path = self.root / "prompt-backup.zip"
+        backup_restore.export_backup(
+            archive_path,
+            categories=[backup_restore.CATEGORY_SYSTEM_PROMPTS],
+        )
+        (self.text_dir / "single_prompt.txt").write_text(
+            "current single\n", encoding="utf-8"
+        )
+        (self.text_dir / "CustomPrompt.txt").unlink()
+        (self.text_dir / "Extra.txt").write_text(
+            "current extra\n", encoding="utf-8"
+        )
+        (self.vision_dir / "image_to_prompt.txt").write_text(
+            "current vision\n", encoding="utf-8"
+        )
+        (self.vision_dir / "CustomVision.txt").unlink()
+        (self.vision_dir / "ExtraVision.txt").write_text(
+            "current extra vision\n", encoding="utf-8"
+        )
+
+        result = backup_restore.restore_backup(
+            archive_path,
+            categories=[backup_restore.CATEGORY_SYSTEM_PROMPTS],
+            mode=backup_restore.RESTORE_MODE_MERGE,
+        )
+
+        self.assertEqual(result["mode"], backup_restore.RESTORE_MODE_MERGE)
+        self.assertEqual(
+            (self.text_dir / "single_prompt.txt").read_text(encoding="utf-8"),
+            "current single\n",
+        )
+        self.assertEqual(
+            (self.text_dir / "CustomPrompt.txt").read_text(encoding="utf-8"),
+            "source custom\n",
+        )
+        self.assertEqual(
+            (self.text_dir / "Extra.txt").read_text(encoding="utf-8"),
+            "current extra\n",
+        )
+        self.assertEqual(
+            (
+                self.vision_dir / "image_to_prompt.txt"
+            ).read_text(encoding="utf-8"),
+            "current vision\n",
+        )
+        self.assertEqual(
+            (self.vision_dir / "CustomVision.txt").read_text(encoding="utf-8"),
+            "source custom vision\n",
+        )
+        self.assertEqual(
+            (self.vision_dir / "ExtraVision.txt").read_text(encoding="utf-8"),
+            "current extra vision\n",
+        )
+
+    def test_restore_prompts_merge_preserves_case_insensitive_same_name(self):
+        (self.text_dir / "single_prompt.txt").write_text(
+            "current single\n", encoding="utf-8"
+        )
+        archive_path = self._write_zip(
+            self.root / "case-prompt.zip",
+            {
+                "manifest.json": self._manifest(
+                    [backup_restore.CATEGORY_SYSTEM_PROMPTS]
+                ),
+                "system_prompts/text/SINGLE_PROMPT.txt": "backup upper\n",
+                "system_prompts/text/NewPrompt.txt": "backup new\n",
+            },
+        )
+
+        backup_restore.restore_backup(
+            archive_path,
+            categories=[backup_restore.CATEGORY_SYSTEM_PROMPTS],
+            mode=backup_restore.RESTORE_MODE_MERGE,
+        )
+
+        self.assertEqual(
+            (self.text_dir / "single_prompt.txt").read_text(encoding="utf-8"),
+            "current single\n",
+        )
+        self.assertEqual(
+            (self.text_dir / "NewPrompt.txt").read_text(encoding="utf-8"),
+            "backup new\n",
+        )
+        self.assertEqual(
+            [
+                path.name.casefold()
+                for path in sorted(self.text_dir.glob("*.txt"))
+            ].count("single_prompt.txt"),
+            1,
+        )
+
+    def test_restore_rejects_unknown_mode_without_side_effects(self):
+        archive_path = self.root / "full.zip"
+        backup_restore.export_backup(archive_path)
+        before_config = self.config_path.read_bytes()
+        before_history = self.history_path.read_bytes()
+
+        for mode in ("overwrite", "", None):
+            with self.subTest(mode=mode):
+                with self.assertRaises(backup_restore.BackupError):
+                    backup_restore.restore_backup(
+                        archive_path,
+                        categories=[backup_restore.CATEGORY_HISTORY],
+                        mode=mode,
+                    )
+
+        self.assertEqual(self.config_path.read_bytes(), before_config)
+        self.assertEqual(self.history_path.read_bytes(), before_history)
+        self.assertFalse(self.backups_dir.exists())
 
     def test_restore_settings_sanitizes_api_keys_hidden_in_config(self):
         archive_path = self._write_zip(
@@ -6459,6 +6717,12 @@ class BackupRestoreUiLogicTests(unittest.TestCase):
         host.backup_restore_select_all_checkbox = _FakeWidget(
             state="disabled"
         )
+        host.backup_restore_mode_var = _ValueStub(
+            backup_restore.RESTORE_MODE_REPLACE
+        )
+        host.backup_restore_replace_radio = _FakeWidget(state="disabled")
+        host.backup_restore_merge_radio = _FakeWidget(state="disabled")
+        host.backup_restore_mode_hint = _ConfigureRecorder()
         host.restore_backup_button = _FakeWidget(state="disabled")
         host.backup_status = _ConfigureRecorder()
         host.backup_restore_archive_path = None
@@ -6550,6 +6814,19 @@ class BackupRestoreUiLogicTests(unittest.TestCase):
             host.backup_restore_select_all_checkbox.options["state"],
             "normal",
         )
+        self.assertEqual(
+            host.backup_restore_mode_var.get(),
+            backup_restore.RESTORE_MODE_REPLACE,
+        )
+        self.assertEqual(
+            host.backup_restore_replace_radio.options["state"], "normal"
+        )
+        self.assertEqual(
+            host.backup_restore_merge_radio.options["state"], "normal"
+        )
+        self.assertIn(
+            "Merge keeps existing", host.backup_restore_mode_hint.options["text"]
+        )
         self.assertEqual(host.restore_backup_button.options["state"], "normal")
         self.assertEqual(
             host._selected_restore_categories(),
@@ -6561,7 +6838,18 @@ class BackupRestoreUiLogicTests(unittest.TestCase):
 
         host.backup_restore_vars[backup_restore.CATEGORY_HISTORY].set(False)
         host._sync_restore_select_all()
+        host._sync_restore_mode_state()
         self.assertFalse(host.backup_restore_select_all_var.get())
+        self.assertEqual(
+            host.backup_restore_mode_var.get(),
+            backup_restore.RESTORE_MODE_REPLACE,
+        )
+        self.assertEqual(
+            host.backup_restore_replace_radio.options["state"], "disabled"
+        )
+        self.assertEqual(
+            host.backup_restore_merge_radio.options["state"], "disabled"
+        )
         host.backup_restore_select_all_var.set(True)
         host._toggle_restore_select_all()
         self.assertTrue(
@@ -6572,6 +6860,9 @@ class BackupRestoreUiLogicTests(unittest.TestCase):
         )
         self.assertFalse(
             host.backup_restore_vars[backup_restore.CATEGORY_API_KEYS].get()
+        )
+        self.assertEqual(
+            host.backup_restore_replace_radio.options["state"], "normal"
         )
 
     def test_export_select_all_toggles_and_export_flow(self):
@@ -6657,6 +6948,20 @@ class BackupRestoreUiLogicTests(unittest.TestCase):
             "disabled",
         )
         self.assertEqual(host.restore_backup_button.options["state"], "disabled")
+        self.assertEqual(
+            host.backup_restore_mode_var.get(),
+            backup_restore.RESTORE_MODE_REPLACE,
+        )
+        self.assertEqual(
+            host.backup_restore_replace_radio.options["state"], "disabled"
+        )
+        self.assertEqual(
+            host.backup_restore_merge_radio.options["state"], "disabled"
+        )
+        self.assertIn(
+            "Select History or System Prompts",
+            host.backup_restore_mode_hint.options["text"],
+        )
         self.assertIn(
             "Could not use backup", host.backup_status.options["text"]
         )
@@ -6694,9 +6999,14 @@ class BackupRestoreUiLogicTests(unittest.TestCase):
             host._restore_selected_backup()
 
         ask_yes_no.assert_called_once()
+        confirmation = ask_yes_no.call_args.args[1]
+        self.assertIn(
+            "restore saved settings and profiles from the backup", confirmation
+        )
         restore_mock.assert_called_once_with(
             "archive.zip",
             categories=[backup_restore.CATEGORY_SETTINGS],
+            mode=backup_restore.RESTORE_MODE_REPLACE,
         )
         self.assertEqual(applied, [[backup_restore.CATEGORY_SETTINGS]])
         self.assertIn(
@@ -6732,6 +7042,119 @@ class BackupRestoreUiLogicTests(unittest.TestCase):
         self.assertEqual(
             host.config_data["gemini_api_key"], "new-gem"
         )
+
+    def test_restore_mode_selector_and_merge_confirmation(self):
+        host = self._host()
+        with patch.object(
+            settings_tab,
+            "inspect_backup",
+            return_value={"categories": [backup_restore.CATEGORY_SETTINGS]},
+        ):
+            host._set_restore_archive("settings.zip")
+        self.assertEqual(
+            host.backup_restore_mode_var.get(),
+            backup_restore.RESTORE_MODE_REPLACE,
+        )
+        self.assertEqual(
+            host.backup_restore_replace_radio.options["state"], "disabled"
+        )
+        self.assertEqual(
+            host.backup_restore_merge_radio.options["state"], "disabled"
+        )
+
+        host = self._host()
+        info = {
+            "categories": [
+                backup_restore.CATEGORY_SETTINGS,
+                backup_restore.CATEGORY_SYSTEM_PROMPTS,
+                backup_restore.CATEGORY_HISTORY,
+            ]
+        }
+        with patch.object(
+            settings_tab, "inspect_backup", return_value=info
+        ):
+            host._set_restore_archive("archive.zip")
+        self.assertEqual(
+            host.backup_restore_mode_var.get(),
+            backup_restore.RESTORE_MODE_REPLACE,
+        )
+        self.assertEqual(
+            host.backup_restore_replace_radio.options["state"], "normal"
+        )
+        self.assertEqual(
+            host.backup_restore_merge_radio.options["state"], "normal"
+        )
+
+        host.backup_restore_mode_var.set(
+            backup_restore.RESTORE_MODE_MERGE
+        )
+        host.backup_restore_vars[
+            backup_restore.CATEGORY_SYSTEM_PROMPTS
+        ].set(False)
+        host._on_restore_category_toggled()
+        self.assertEqual(
+            host.backup_restore_merge_radio.options["state"], "normal"
+        )
+        host.backup_restore_vars[backup_restore.CATEGORY_HISTORY].set(False)
+        host._on_restore_category_toggled()
+        self.assertEqual(
+            host.backup_restore_replace_radio.options["state"], "disabled"
+        )
+        self.assertEqual(
+            host.backup_restore_merge_radio.options["state"], "disabled"
+        )
+
+        host.backup_restore_vars[backup_restore.CATEGORY_HISTORY].set(True)
+        host.backup_restore_vars[
+            backup_restore.CATEGORY_SYSTEM_PROMPTS
+        ].set(True)
+        host.backup_restore_vars[backup_restore.CATEGORY_SETTINGS].set(False)
+        host._on_restore_category_toggled()
+        host.backup_restore_mode_var.set(
+            backup_restore.RESTORE_MODE_MERGE
+        )
+        applied = []
+        host._apply_backup_restore = lambda categories: applied.append(
+            list(categories)
+        )
+        with patch.object(
+            settings_tab.messagebox, "askyesno", return_value=True
+        ) as ask_yes_no, patch.object(
+            settings_tab,
+            "restore_backup",
+            return_value={
+                "pre_restore_backup": "pre-restore-test.zip",
+                "categories": [
+                    backup_restore.CATEGORY_HISTORY,
+                    backup_restore.CATEGORY_SYSTEM_PROMPTS,
+                ],
+                "mode": backup_restore.RESTORE_MODE_MERGE,
+            },
+        ) as restore_mock:
+            host._restore_selected_backup()
+
+        confirmation = ask_yes_no.call_args.args[1]
+        self.assertIn("merge backup entries into current history", confirmation)
+        self.assertIn("merge backup prompts", confirmation)
+        self.assertIn("same-named prompt files keep the existing version", confirmation)
+        restore_mock.assert_called_once_with(
+            "archive.zip",
+            categories=[
+                backup_restore.CATEGORY_SYSTEM_PROMPTS,
+                backup_restore.CATEGORY_HISTORY,
+            ],
+            mode=backup_restore.RESTORE_MODE_MERGE,
+        )
+        self.assertEqual(
+            applied,
+            [[
+                backup_restore.CATEGORY_SYSTEM_PROMPTS,
+                backup_restore.CATEGORY_HISTORY,
+            ]],
+        )
+        status_text = host.backup_status.options["text"]
+        self.assertIn("(Merge mode)", status_text)
+        self.assertIn("pre-restore-test.zip", status_text)
 
 
 if __name__ == "__main__":

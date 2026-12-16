@@ -50,6 +50,10 @@ CATEGORY_LABELS = {
     CATEGORY_HISTORY: "History",
 }
 
+RESTORE_MODE_REPLACE = "replace"
+RESTORE_MODE_MERGE = "merge"
+RESTORE_MODES = (RESTORE_MODE_REPLACE, RESTORE_MODE_MERGE)
+
 SETTINGS_CONFIG_MEMBER = "settings/config.json"
 SETTINGS_MODEL_PROFILES_MEMBER = "settings/model_profiles.json"
 SETTINGS_LORA_PROFILES_MEMBER = "settings/lora_profiles.json"
@@ -64,10 +68,19 @@ API_KEYS_MEMBER = "api_keys/api_keys.json"
 HISTORY_MEMBER = "history/history.db"
 PROMPTS_TEXT_PREFIX = "system_prompts/text/"
 PROMPTS_VISION_PREFIX = "system_prompts/vision/"
+_HISTORY_CONTENT_COLUMNS = tuple(
+    column for column in HISTORY_COLUMNS if column != "id"
+)
 
 
 class BackupError(ValueError):
     """Raised when a backup archive cannot be created, read, or restored."""
+
+
+def _normalize_restore_mode(mode):
+    if mode not in RESTORE_MODES:
+        raise BackupError(f"Unknown restore mode: {mode!r}")
+    return mode
 
 
 def _normalize_categories(categories):
@@ -499,7 +512,7 @@ def _settings_file_targets():
     }
 
 
-def _restore_prompt_files(prompt_members):
+def _restore_prompt_files(prompt_members, mode=RESTORE_MODE_REPLACE):
     prompt_targets = (
         (PROMPTS_TEXT_PREFIX, Path(SYSTEM_PROMPTS_DIR)),
         (PROMPTS_VISION_PREFIX, Path(VISION_SYSTEM_PROMPTS_DIR)),
@@ -511,11 +524,82 @@ def _restore_prompt_files(prompt_members):
             if name.startswith(prefix):
                 filename = name[len(prefix) :]
                 incoming[filename] = data.decode("utf-8")
-        for filename in sorted(incoming):
-            write_text_atomic(directory / filename, incoming[filename])
-        for existing in sorted(directory.glob("*.txt")):
-            if existing.is_file() and existing.name not in incoming:
-                existing.unlink()
+        if mode == RESTORE_MODE_MERGE:
+            existing_names = {
+                path.name.casefold()
+                for path in directory.glob("*.txt")
+                if path.is_file()
+            }
+            for filename in sorted(incoming):
+                normalized_name = filename.casefold()
+                if normalized_name in existing_names:
+                    continue
+                write_text_atomic(directory / filename, incoming[filename])
+                existing_names.add(normalized_name)
+        else:
+            for filename in sorted(incoming):
+                write_text_atomic(directory / filename, incoming[filename])
+            incoming_names = {
+                filename.casefold() for filename in incoming
+            }
+            for existing in sorted(directory.glob("*.txt")):
+                if (
+                    existing.is_file()
+                    and existing.name.casefold() not in incoming_names
+                ):
+                    existing.unlink()
+
+
+def _merge_history_bytes(archive_bytes):
+    try:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            backup_path = Path(temp_dir) / "backup.db"
+            merged_path = Path(temp_dir) / "merged.db"
+            backup_path.write_bytes(archive_bytes)
+            if Path(HISTORY_DB_PATH).is_file():
+                source = sqlite3.connect(str(HISTORY_DB_PATH), timeout=10)
+                try:
+                    target = sqlite3.connect(str(merged_path))
+                    try:
+                        source.backup(target)
+                    finally:
+                        target.close()
+                finally:
+                    source.close()
+
+            columns = ", ".join(_HISTORY_CONTENT_COLUMNS)
+            placeholders = ", ".join(
+                "?" for _ in _HISTORY_CONTENT_COLUMNS
+            )
+            with closing(
+                sqlite3.connect(str(merged_path), timeout=10)
+            ) as connection, connection:
+                connection.execute(HISTORY_SCHEMA_SQL)
+                existing = {
+                    tuple(row)
+                    for row in connection.execute(
+                        f"SELECT {columns} FROM generations"
+                    )
+                }
+                with closing(sqlite3.connect(str(backup_path))) as backup_db:
+                    backup_rows = backup_db.execute(
+                        f"SELECT {columns} FROM generations"
+                    ).fetchall()
+                for row in backup_rows:
+                    values = tuple(row)
+                    if values in existing:
+                        continue
+                    connection.execute(
+                        f"INSERT INTO generations ({columns}) "
+                        f"VALUES ({placeholders})",
+                        values,
+                    )
+                    existing.add(values)
+            return merged_path.read_bytes()
+    except (OSError, sqlite3.Error) as error:
+        raise BackupError(
+            f"Could not merge history database: {error}"
+        )
 
 
 def _create_pre_restore_backup(backup_root):
@@ -531,7 +615,13 @@ def _create_pre_restore_backup(backup_root):
     return Path(result["path"])
 
 
-def restore_backup(archive_path, categories=None, backups_dir=None):
+def restore_backup(
+    archive_path,
+    categories=None,
+    backups_dir=None,
+    mode=RESTORE_MODE_REPLACE,
+):
+    mode = _normalize_restore_mode(mode)
     plan = _load_archive(archive_path)
     archive_categories = plan["manifest"]["categories"]
     if categories is None:
@@ -592,14 +682,16 @@ def restore_backup(archive_path, categories=None, backups_dir=None):
             write_json_atomic(CONFIG_PATH, merged_config)
 
     if CATEGORY_SYSTEM_PROMPTS in selected:
-        _restore_prompt_files(plan["categories"][CATEGORY_SYSTEM_PROMPTS])
+        _restore_prompt_files(
+            plan["categories"][CATEGORY_SYSTEM_PROMPTS], mode=mode
+        )
         restored.append(CATEGORY_SYSTEM_PROMPTS)
 
     if CATEGORY_HISTORY in selected:
-        write_bytes_atomic(
-            HISTORY_DB_PATH,
-            plan["categories"][CATEGORY_HISTORY][HISTORY_MEMBER],
-        )
+        history_bytes = plan["categories"][CATEGORY_HISTORY][HISTORY_MEMBER]
+        if mode == RESTORE_MODE_MERGE:
+            history_bytes = _merge_history_bytes(history_bytes)
+        write_bytes_atomic(HISTORY_DB_PATH, history_bytes)
         restored.append(CATEGORY_HISTORY)
 
     restored.sort(key=CATEGORY_ORDER.index)
@@ -608,4 +700,5 @@ def restore_backup(archive_path, categories=None, backups_dir=None):
         "categories": restored,
         "pre_restore_backup": str(pre_restore_path),
         "manifest": plan["manifest"],
+        "mode": mode,
     }

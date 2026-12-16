@@ -306,7 +306,8 @@ class HelpTabMixin:
             (
                 "body",
                 "Generate Prompt — runs the selected engine and clears the "
-                "previous output. Status, quota, and elapsed time appear above the "
+                "previous output. While generating, the button changes to Stop "
+                "to cancel. Status, quota, and elapsed time appear above the "
                 "result.\n",
             ),
             (
@@ -358,7 +359,8 @@ class HelpTabMixin:
             (
                 "body",
                 "Generate Prompt from Image — analyzes the image and writes the "
-                "prompt; analysis runs in the background.\n",
+                "prompt; analysis runs in the background. The button changes to "
+                "Stop while generating so you can cancel.\n",
             ),
             (
                 "body",
@@ -387,8 +389,9 @@ class HelpTabMixin:
             ),
             (
                 "body",
-                "ComfyUI base URL / Forge Neo base URL — used only when unloading "
-                "external VRAM during a Local pre-flight.\n",
+                "ComfyUI base URL (VRAM unload) / Forge Neo base URL (VRAM "
+                "unload) — used only when unloading external VRAM during a Local "
+                "pre-flight.\n",
             ),
             (
                 "body",
@@ -402,8 +405,9 @@ class HelpTabMixin:
             ),
             (
                 "body",
-                "Add a camera / lens — adds the typed entry to the Generator's "
-                "camera list (existing entries are selected on the Generator tab).\n",
+                "Add a camera / lens — type an entry and click Add Camera to add "
+                "it to the Generator's camera list (existing entries are selected "
+                "on the Generator tab).\n",
             ),
             (
                 "body",
@@ -426,12 +430,31 @@ class HelpTabMixin:
             ),
             (
                 "body",
+                "Backup & Restore — Export backup: check any of Settings & Model "
+                "Profiles, System Prompts, API Keys, and History (or Select All), "
+                "then Export Backup... to save them in one ZIP. Restore backup: "
+                "Choose Backup... enables and checks only categories present in "
+                "the archive; check the categories to restore and click Restore "
+                "Backup. A timestamped safety backup of current data is always "
+                "saved in backups/ (pre-restore-...zip) first.\n",
+            ),
+            (
+                "body",
+                "Restore mode (History / System Prompts) — enabled when History "
+                "and/or System Prompts is checked. Replace overwrites those "
+                "categories with the backup. Merge keeps existing History rows "
+                "and prompt files, adds only missing backup entries, and keeps "
+                "the existing version of same-named prompt files. The mode "
+                "applies only to History and System Prompts.\n",
+            ),
+            (
+                "body",
                 "Reset / Delete All Personal Data — permanently deletes settings "
                 "and model profiles, LoRA profiles, camera entries, custom system "
                 "prompt .txt files, history entries, the saved rough idea, and "
                 "cached model lists. The 3 baseline prompts (single_prompt, "
                 "multi_prompt, image_to_prompt) are restored; saved API keys are "
-                "deleted only when the checkbox is enabled.\n\n",
+                "deleted only when Also delete saved API keys is checked.\n\n",
             ),
             ("heading", "History tab\n"),
             (
