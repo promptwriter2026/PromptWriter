@@ -1,7 +1,7 @@
-import json
 import re
 import tkinter
 from tkinter import messagebox
+from urllib.parse import urlparse
 
 import customtkinter as ctk
 
@@ -17,11 +17,34 @@ from promptwriter.config import (
     model_cache_key,
 )
 from promptwriter.services.lora import lora_profile_value
-from promptwriter.storage.app_files import read_json
+from promptwriter.storage.app_files import read_json_safe, write_json
 from promptwriter.storage.config_store import load_config, save_config
 from promptwriter.storage.personal_data_reset import reset_personal_data
 from promptwriter.storage.profile_store import delete_profile, list_profiles
 from promptwriter.ui.model_selector import resolve_saved_engine_models
+
+PROMPT_NAME_PATTERN = re.compile(r"[\w .-]+", flags=re.UNICODE)
+PROMPT_NAME_ERROR = (
+    "Use letters, numbers, spaces, dots, underscores, or hyphens"
+)
+
+
+def is_valid_prompt_name(model_name):
+    if not isinstance(model_name, str):
+        return False
+    model_name = model_name.strip()
+    if not model_name or model_name in (".", ".."):
+        return False
+    return PROMPT_NAME_PATTERN.fullmatch(model_name) is not None
+
+
+def is_valid_lm_studio_url(url):
+    try:
+        parsed = urlparse(url)
+        parsed.port
+    except ValueError:
+        return False
+    return parsed.scheme in ("http", "https") and bool(parsed.hostname)
 
 
 class SettingsTabMixin:
@@ -452,10 +475,8 @@ class SettingsTabMixin:
         else:
             updated_profiles[existing_index] = profile
         try:
-            LORA_PROFILES_PATH.write_text(
-                json.dumps(updated_profiles, indent=2), encoding="utf-8"
-            )
-        except OSError as error:
+            write_json(LORA_PROFILES_PATH, updated_profiles)
+        except (OSError, TypeError, ValueError) as error:
             self.lora_status.configure(
                 text=f"Could not save LoRA profile: {error}", text_color="red"
             )
@@ -493,10 +514,8 @@ class SettingsTabMixin:
             )
             return
         try:
-            LORA_PROFILES_PATH.write_text(
-                json.dumps(updated_profiles, indent=2), encoding="utf-8"
-            )
-        except OSError as error:
+            write_json(LORA_PROFILES_PATH, updated_profiles)
+        except (OSError, TypeError, ValueError) as error:
             self.lora_status.configure(
                 text=f"Could not delete LoRA profile: {error}", text_color="red"
             )
@@ -564,42 +583,60 @@ class SettingsTabMixin:
         base_url = self.lm_studio_url_entry.get().strip()
         if not base_url:
             base_url = DEFAULT_LM_STUDIO_BASE_URL
+        if not is_valid_lm_studio_url(base_url):
+            self.settings_status.configure(
+                text=(
+                    "Enter a valid LM Studio URL, for example "
+                    "http://127.0.0.1:1234"
+                ),
+                text_color="red",
+            )
+            return
         comfyui_url = (
             self.comfyui_url_entry.get().strip() or DEFAULT_COMFYUI_BASE_URL
         )
         forge_url = self.forge_url_entry.get().strip() or DEFAULT_FORGE_BASE_URL
-        self.config_data = {
-            "gemini_api_key": self.gemini_key_entry.get().strip(),
-            "groq_api_key": self.groq_key_entry.get().strip(),
-            "lm_studio_base_url": base_url,
-            "comfyui_base_url": comfyui_url,
-            "forge_base_url": forge_url,
-            "engine": selection["engine"],
-            "selected_api_model": selection["selected_api_model"],
-            "selected_api_models": selection["selected_api_models"],
-            "generator_engine": generator_engine,
-            "generator_model": generator_model,
-            "vision_engine": vision_engine,
-            "vision_model": vision_model,
-            "generator_selected_models": selection["generator_selected_models"],
-            "vision_selected_models": selection["vision_selected_models"],
-            "ui_state": self._collect_ui_state(),
-            "available_models": {
-                provider: models
-                for provider, models in self.available_models.items()
-            },
-            **{
-                model_cache_key(engine): models
-                for engine, models in self.available_models.items()
-            },
-        }
+        existing_config = (
+            self.config_data if isinstance(getattr(self, "config_data", None), dict) else {}
+        )
+        config_data = dict(existing_config)
+        config_data.update(
+            {
+                "gemini_api_key": self.gemini_key_entry.get().strip(),
+                "groq_api_key": self.groq_key_entry.get().strip(),
+                "lm_studio_base_url": base_url,
+                "comfyui_base_url": comfyui_url,
+                "forge_base_url": forge_url,
+                "engine": selection["engine"],
+                "selected_api_model": selection["selected_api_model"],
+                "selected_api_models": selection["selected_api_models"],
+                "generator_engine": generator_engine,
+                "generator_model": generator_model,
+                "vision_engine": vision_engine,
+                "vision_model": vision_model,
+                "generator_selected_models": selection[
+                    "generator_selected_models"
+                ],
+                "vision_selected_models": selection["vision_selected_models"],
+                "ui_state": self._collect_ui_state(),
+                "available_models": {
+                    provider: models
+                    for provider, models in self.available_models.items()
+                },
+                **{
+                    model_cache_key(engine): models
+                    for engine, models in self.available_models.items()
+                },
+            }
+        )
         try:
-            save_config(self.config_data)
-        except OSError as error:
+            save_config(config_data)
+        except (OSError, TypeError, ValueError) as error:
             self.settings_status.configure(
                 text=f"Could not save settings: {error}", text_color="red"
             )
             return
+        self.config_data = config_data
         self.settings_status.configure(text="Settings saved", text_color="green")
         self.after(200, self._refresh_lm_studio_status)
 
@@ -700,8 +737,8 @@ class SettingsTabMixin:
 
     def _apply_personal_data_reset(self):
         self.config_data = load_config()
-        self.cameras = read_json(CAMERAS_PATH, [])
-        self.lora_profiles = read_json(LORA_PROFILES_PATH, [])
+        self.cameras = read_json_safe(CAMERAS_PATH, [])
+        self.lora_profiles = read_json_safe(LORA_PROFILES_PATH, [])
         for entry in (
             self.gemini_key_entry,
             self.groq_key_entry,
@@ -748,8 +785,15 @@ class SettingsTabMixin:
             )
             return
         if camera not in self.cameras:
-            self.cameras.append(camera)
-            CAMERAS_PATH.write_text(json.dumps(self.cameras, indent=2), encoding="utf-8")
+            updated_cameras = [*self.cameras, camera]
+            try:
+                write_json(CAMERAS_PATH, updated_cameras)
+            except (OSError, TypeError, ValueError) as error:
+                self.settings_status.configure(
+                    text=f"Could not save camera: {error}", text_color="red"
+                )
+                return
+            self.cameras = updated_cameras
         self.camera_entry.delete(0, "end")
         self._refresh_generator_options()
         self.settings_status.configure(text="Camera added", text_color="green")
@@ -768,6 +812,11 @@ class SettingsTabMixin:
         if not model_name:
             self.settings_status.configure(
                 text="Select a system prompt to load", text_color="red"
+            )
+            return
+        if not is_valid_prompt_name(model_name):
+            self.settings_status.configure(
+                text=PROMPT_NAME_ERROR, text_color="red"
             )
             return
         prompt_path = prompt_directory / f"{model_name}.txt"
@@ -817,6 +866,11 @@ class SettingsTabMixin:
                 text="Select a system prompt to delete", text_color="red"
             )
             return
+        if not is_valid_prompt_name(model_name):
+            self.settings_status.configure(
+                text=PROMPT_NAME_ERROR, text_color="red"
+            )
+            return
         prompt_path = prompt_directory / f"{model_name}.txt"
         if not prompt_path.is_file():
             self.settings_status.configure(
@@ -861,12 +915,9 @@ class SettingsTabMixin:
                 text="Enter a model name and system prompt", text_color="red"
             )
             return
-        if model_name in (".", "..") or not re.fullmatch(
-            r"[\w .-]+", model_name, flags=re.UNICODE
-        ):
+        if not is_valid_prompt_name(model_name):
             self.settings_status.configure(
-                text="Use letters, numbers, spaces, dots, underscores, or hyphens",
-                text_color="red",
+                text=PROMPT_NAME_ERROR, text_color="red"
             )
             return
         if not messagebox.askyesno(

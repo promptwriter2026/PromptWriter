@@ -1,5 +1,9 @@
+import copy
 import json
+import os
 import shutil
+import tempfile
+from pathlib import Path
 
 from promptwriter.config import (
     APP_DIR,
@@ -46,10 +50,10 @@ def ensure_app_files():
 
     for path, default_value in DEFAULT_JSON_FILES.items():
         if not path.exists():
-            path.write_text(json.dumps(default_value, indent=2), encoding="utf-8")
+            write_json(path, default_value)
 
     if not CONFIG_PATH.exists():
-        CONFIG_PATH.write_text(json.dumps(DEFAULT_CONFIG, indent=2), encoding="utf-8")
+        write_json(CONFIG_PATH, DEFAULT_CONFIG)
     initialize_history_database()
 
     _ensure_baseline_prompts()
@@ -63,5 +67,77 @@ def read_json(path, default_value):
     return value
 
 
+def write_text_atomic(path, content):
+    """Write text to a sibling temp file, then replace the target atomically."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent)
+    )
+    temp_path = Path(temp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as data_file:
+            fd = None
+            data_file.write(content)
+            data_file.flush()
+            os.fsync(data_file.fileno())
+        os.replace(temp_path, path)
+        temp_path = None
+    except Exception:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if temp_path is not None:
+            try:
+                temp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
+
+
 def write_json(path, value):
-    path.write_text(json.dumps(value, indent=2), encoding="utf-8")
+    write_text_atomic(path, json.dumps(value, indent=2))
+
+
+def _corrupt_backup_path(path):
+    candidate = path.with_name(f"{path.name}.corrupt.bak")
+    index = 2
+    while candidate.exists():
+        candidate = path.with_name(f"{path.name}.corrupt.{index}.bak")
+        index += 1
+    return candidate
+
+
+def quarantine_corrupt_json(path):
+    """Move a corrupt JSON file to a unique backup path when possible."""
+    try:
+        if not path.exists():
+            return None
+        backup_path = _corrupt_backup_path(path)
+        path.replace(backup_path)
+        return backup_path
+    except OSError:
+        return None
+
+
+def read_json_safe(path, default_value):
+    """Read JSON, replacing malformed/type-invalid files with a valid default.
+
+    Corrupt files are preserved as ``<name>.corrupt.bak`` before a default is
+    written, so invalid input cannot crash startup or silently destroy data.
+    """
+    try:
+        return read_json(path, default_value)
+    except FileNotFoundError:
+        return copy.deepcopy(default_value)
+    except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
+        quarantine_corrupt_json(path)
+        try:
+            write_json(path, copy.deepcopy(default_value))
+        except (OSError, TypeError, ValueError):
+            pass
+        return copy.deepcopy(default_value)
+    except OSError:
+        return copy.deepcopy(default_value)

@@ -22,6 +22,7 @@ from promptwriter.services.vram_monitor import (
     vram_label_text,
     vram_usage_color,
 )
+from promptwriter.ui.generation_cancel import raise_if_generation_cancelled
 
 
 VRAM_POLL_INTERVAL_MS = 2000
@@ -234,6 +235,12 @@ class VRAMMixin:
             pass
 
     def _free_external_vram_in_worker(self, context):
+        cancel_event = (
+            self._generation_cancel_event(context)
+            if hasattr(self, "_generation_cancel_event")
+            else None
+        )
+        raise_if_generation_cancelled(cancel_event)
         self._schedule_ui(
             0,
             self._set_generation_status,
@@ -245,8 +252,13 @@ class VRAMMixin:
             freed = free_external_vram_from_config()
         except (OSError, ValueError):
             freed = []
+        raise_if_generation_cancelled(cancel_event)
         if freed:
-            time.sleep(VRAM_RELEASE_WAIT_SECONDS)
+            if cancel_event is not None:
+                cancel_event.wait(VRAM_RELEASE_WAIT_SECONDS)
+            else:
+                time.sleep(VRAM_RELEASE_WAIT_SECONDS)
+            raise_if_generation_cancelled(cancel_event)
         self._schedule_ui(
             0, self._set_generation_status, context, "Generating...", "gray"
         )

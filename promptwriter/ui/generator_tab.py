@@ -572,6 +572,8 @@ class GeneratorTabMixin(GenerationCancelMixin):
         self.output_text.delete("1.0", "end")
         self.output_text.configure(state="disabled")
         cancel_event = self._begin_generation("generator")
+        if engine == LOCAL_ENGINE:
+            self._register_local_generation(cancel_event)
         self.generate_button.configure(text="Stop", state="normal")
         self.status_label.configure(
             text=(
@@ -632,7 +634,7 @@ class GeneratorTabMixin(GenerationCancelMixin):
         fallback_models=None,
         cancel_event=None,
     ):
-        status_callback = lambda message: self.after(
+        status_callback = lambda message: self._schedule_ui(
             0, self.set_retry_status, message, "generator", cancel_event
         )
         start_time = None
@@ -643,9 +645,12 @@ class GeneratorTabMixin(GenerationCancelMixin):
                 self._free_external_vram_in_worker("generator")
                 raise_if_generation_cancelled(cancel_event)
             if engine == LOCAL_ENGINE:
+                raise_if_generation_cancelled(cancel_event)
+                self._wait_for_lm_studio_unload(cancel_event)
                 ensure_model_loaded(
                     api_model,
                     context_length=generation_settings.get("context_length"),
+                    cancel_event=cancel_event,
                 )
                 raise_if_generation_cancelled(cancel_event)
             start_time = time.time()
@@ -670,7 +675,10 @@ class GeneratorTabMixin(GenerationCancelMixin):
             )
             raise_if_generation_cancelled(cancel_event)
             elapsed = time.time() - start_time
+            if engine == LOCAL_ENGINE:
+                self._unregister_local_generation(cancel_event)
             if engine == LOCAL_ENGINE and generation_settings["auto_unload"]:
+                raise_if_generation_cancelled(cancel_event)
                 self._auto_unload_lm_studio_model()
                 raise_if_generation_cancelled(cancel_event)
             generated_prompt = enforce_lora_trigger_prefix(
@@ -680,14 +688,14 @@ class GeneratorTabMixin(GenerationCancelMixin):
                 raise ValueError("The generation result was not prompt text.")
             raise_if_generation_cancelled(cancel_event)
         except GenerationCancelled:
-            self.after(
+            self._schedule_ui(
                 0, self._on_generator_generation_cancelled, cancel_event
             )
             return
         except requests.exceptions.RequestException as error:
             if start_time is not None:
                 elapsed = time.time() - start_time
-            self.after(
+            self._schedule_ui(
                 0,
                 self.handle_generation_error,
                 f"{engine} generation failed: {error}",
@@ -700,7 +708,7 @@ class GeneratorTabMixin(GenerationCancelMixin):
         except Exception as error:
             if start_time is not None:
                 elapsed = time.time() - start_time
-            self.after(
+            self._schedule_ui(
                 0,
                 self.handle_generation_error,
                 f"{engine} generation failed: {error}",
@@ -710,8 +718,11 @@ class GeneratorTabMixin(GenerationCancelMixin):
                 cancel_event,
             )
             return
+        finally:
+            if engine == LOCAL_ENGINE:
+                self._unregister_local_generation(cancel_event)
 
-        self.after(
+        self._schedule_ui(
             0,
             self._on_generation_success,
             generated_prompt,

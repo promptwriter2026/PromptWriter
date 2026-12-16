@@ -16,7 +16,7 @@ from promptwriter.config import (
     VISION_SYSTEM_PROMPTS_DIR,
 )
 from promptwriter.services.lora import lora_profile_value
-from promptwriter.storage.app_files import ensure_app_files, read_json
+from promptwriter.storage.app_files import ensure_app_files, read_json_safe
 from promptwriter.storage.config_store import load_config, save_config
 from promptwriter.storage.profile_store import TEMPERATURE_MAX
 from promptwriter.ui.generator_tab import GeneratorTabMixin
@@ -69,8 +69,8 @@ class PromptGeneratorApp(
         self.minsize(780, 600)
 
         self.config_data = load_config()
-        self.cameras = read_json(CAMERAS_PATH, [])
-        self.lora_profiles = read_json(LORA_PROFILES_PATH, [])
+        self.cameras = read_json_safe(CAMERAS_PATH, [])
+        self.lora_profiles = read_json_safe(LORA_PROFILES_PATH, [])
         self.model_names = self._get_model_names()
         self.history_selection = None
         self.history_selection_id = None
@@ -409,7 +409,7 @@ class PromptGeneratorApp(
             self.generate_image_prompt_button.configure(
                 text="Generate Prompt from Image", state="normal"
             )
-            self.select_image_button.configure(state="normal")
+            self._set_image_selection_locked(False)
             self._update_quota_label(self.image_quota_label, engine, None)
         else:
             output_text = self.output_text

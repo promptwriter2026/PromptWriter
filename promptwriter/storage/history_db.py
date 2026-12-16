@@ -68,15 +68,24 @@ def insert_generation(
         )
 
 
+def _escape_like(search_text):
+    return (
+        str(search_text)
+        .replace("\\", "\\\\")
+        .replace("%", "\\%")
+        .replace("_", "\\_")
+    )
+
+
 def fetch_recent_generations(search_text="", favorites_only=False):
-    search_pattern = f"%{search_text}%"
+    search_pattern = f"%{_escape_like(search_text)}%"
     with closing(sqlite3.connect(HISTORY_DB_PATH)) as connection, connection:
         return connection.execute(
             """
             SELECT id, timestamp, rough_idea, is_favorite
             FROM generations
-            WHERE (? = '' OR rough_idea LIKE ? COLLATE NOCASE
-                   OR generated_prompt LIKE ? COLLATE NOCASE)
+            WHERE (? = '' OR rough_idea LIKE ? ESCAPE '\\' COLLATE NOCASE
+                   OR generated_prompt LIKE ? ESCAPE '\\' COLLATE NOCASE)
               AND (? = 0 OR is_favorite = 1)
             ORDER BY id DESC
             LIMIT ?

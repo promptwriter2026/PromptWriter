@@ -12,6 +12,7 @@ from promptwriter.services.model_catalog import (
     preferred_default_model,
 )
 from promptwriter.storage.config_store import load_config, save_config
+from promptwriter.ui.generation_cancel import schedule_ui_callback
 
 
 def _clean_engine_model_map(mapping):
@@ -221,7 +222,7 @@ class ModelSelectorMixin:
             self.generator_lm_studio_status_label,
         )
         self._refresh_profile("text", sync_temperature=sync_profile)
-        self.after(200, self._refresh_lm_studio_status)
+        schedule_ui_callback(self, 200, self._refresh_lm_studio_status)
 
     def _on_generator_engine_selected(self, engine):
         self._on_engine_changed(engine, sync_profile=True)
@@ -249,7 +250,7 @@ class ModelSelectorMixin:
             self.image_lm_studio_status_label,
         )
         self._refresh_profile("vision", sync_temperature=sync_profile)
-        self.after(200, self._refresh_lm_studio_status)
+        schedule_ui_callback(self, 200, self._refresh_lm_studio_status)
 
     def _on_image_api_model_changed(self, model):
         engine = self.image_engine_menu.get()
@@ -305,9 +306,19 @@ class ModelSelectorMixin:
         except Exception as error:
             if engine == LOCAL_ENGINE:
                 print(f"Could not fetch Local models: {error}")
-            self.after(0, self._on_models_error, engine, error, context)
+            schedule_ui_callback(
+                self, 0, self._on_models_error, engine, error, context
+            )
             return
-        self.after(0, self._on_models_fetched, engine, models, fallback_message, context)
+        schedule_ui_callback(
+            self,
+            0,
+            self._on_models_fetched,
+            engine,
+            models,
+            fallback_message,
+            context,
+        )
 
     def _on_models_fetched(
         self, engine, models, fallback_message=None, context="generator"
@@ -321,7 +332,6 @@ class ModelSelectorMixin:
                 if model_name and model_name not in model_list:
                     model_list.append(str(model_name))
         if not model_list:
-            self.available_models[engine] = []
             self._on_models_error(
                 engine,
                 fallback_message or f"No {engine} models were returned.",
@@ -371,18 +381,18 @@ class ModelSelectorMixin:
 
     def _on_models_error(self, engine, error, context):
         self._set_fetch_buttons_state("normal")
-        for selected_engine, menu in (
-            (self.engine_menu.get(), self.api_model_menu),
-            (self.image_engine_menu.get(), self.image_api_model_menu),
-        ):
-            if selected_engine == engine:
-                model_list = [MODEL_PLACEHOLDER]
-                menu.configure(values=model_list)
-                menu.set(model_list[0])
-                self._refresh_profile(
-                    "text" if menu is self.api_model_menu else "vision",
-                    sync_temperature=False,
-                )
+        cached_models = self.available_models.get(engine, [])
+        has_cached_models = isinstance(cached_models, (list, tuple)) and any(
+            model is not None and str(model).strip()
+            for model in cached_models
+        )
+        if has_cached_models:
+            if self.engine_menu.get() == engine:
+                self._set_api_model_options("generator", engine)
+                self._refresh_profile("text", sync_temperature=False)
+            if self.image_engine_menu.get() == engine:
+                self._set_api_model_options("vision", engine)
+                self._refresh_profile("vision", sync_temperature=False)
         status_label = (
             self.status_label if context == "generator" else self.image_status_label
         )

@@ -14,6 +14,7 @@ from unittest.mock import Mock, patch
 
 import requests
 import customtkinter as ctk
+from tkinterdnd2 import DND_FILES
 
 from promptwriter.config import LOCAL_ENGINE, MODEL_PLACEHOLDER
 from promptwriter.services import (
@@ -23,19 +24,51 @@ from promptwriter.services import (
     vram_cleanup_api,
     vram_monitor,
 )
-from promptwriter.storage import app_files, history_db, personal_data_reset, profile_store
+from promptwriter.storage import (
+    app_files,
+    config_store,
+    history_db,
+    personal_data_reset,
+    profile_store,
+)
 from promptwriter.services.prompt_builder import (
     VISION_DEFAULT_USER_PROMPT,
     assemble_image_request,
     assemble_text_request,
 )
-from promptwriter.ui import generator_tab, help_tab, image_tab
+from promptwriter.ui import (
+    app as app_module,
+    generator_tab,
+    help_tab,
+    image_tab,
+    lm_studio_panel,
+    settings_tab,
+    vram_ui,
+)
+from promptwriter.ui.generation_cancel import (
+    GenerationCancelMixin,
+    LocalGenerationCoordinator,
+    get_local_generation_coordinator,
+    schedule_ui_callback,
+)
 from promptwriter.ui.generator_tab import GeneratorTabMixin
 from promptwriter.ui.image_tab import ImagePromptTabMixin
+from promptwriter.ui.lm_studio_panel import (
+    LMStudioMixin,
+    UNLOAD_BLOCKED_BY_GENERATION_STATUS,
+    describe_lm_studio_error,
+    lm_studio_endpoint,
+)
 from promptwriter.ui.model_selector import (
     ModelSelectorMixin,
     build_selection_payload,
     resolve_saved_engine_models,
+)
+from promptwriter.ui.settings_tab import (
+    PROMPT_NAME_ERROR,
+    SettingsTabMixin,
+    is_valid_lm_studio_url,
+    is_valid_prompt_name,
 )
 from promptwriter.ui.help_tab import (
     HELP_GUIDE_TAB,
@@ -46,6 +79,7 @@ from promptwriter.ui.help_tab import (
     HelpTabMixin,
 )
 from promptwriter.ui.tooltip import ToolTip, clamp_tooltip_position
+from promptwriter.ui.vram_ui import VRAMMixin
 from promptwriter.utils.text import strip_think_tags
 
 
@@ -1635,6 +1669,30 @@ class HistoryStoreTests(unittest.TestCase):
         remaining = history_db.fetch_recent_generations()
         self.assertEqual([row[2] for row in remaining], ["new idea"])
 
+    def test_search_escapes_like_wildcards(self):
+        self._insert("100% done idea", "percent prompt")
+        self._insert("100 done idea", "plain prompt")
+        self._insert("abc_def idea", "underscore prompt")
+        self._insert("abcdef idea", "letters prompt")
+        self._insert("path\\idea", "slash prompt")
+
+        self.assertEqual(
+            [row[2] for row in history_db.fetch_recent_generations("100%")],
+            ["100% done idea"],
+        )
+        self.assertEqual(
+            [row[2] for row in history_db.fetch_recent_generations("abc_")],
+            ["abc_def idea"],
+        )
+        self.assertEqual(
+            [row[2] for row in history_db.fetch_recent_generations("path\\")],
+            ["path\\idea"],
+        )
+        self.assertEqual(
+            [row[2] for row in history_db.fetch_recent_generations("%")],
+            ["100% done idea"],
+        )
+
 
 class PersonalDataResetTests(unittest.TestCase):
     def setUp(self):
@@ -3218,6 +3276,8 @@ class _FakeImageCancelHost(ImagePromptTabMixin):
         self.image_time_label = _FakeWidget(text="Time: --")
         self.image_quota_label = _FakeWidget(text="Quota: N/A")
         self.image_output_text = _FakeText()
+        self._image_drop_targets = ()
+        self._image_selection_locked = False
         self.errors = []
         self.after_jobs = []
 
@@ -3244,6 +3304,7 @@ class _FakeImageCancelHost(ImagePromptTabMixin):
         ):
             return False
         self._finish_generation(context, cancel_event)
+        self._set_image_selection_locked(False)
         self.errors.append(error_msg)
         self.generate_image_prompt_button.configure(
             text="Generate Prompt from Image", state="normal"
@@ -3502,6 +3563,1925 @@ class GeminiFetchFastTests(unittest.TestCase):
 
         self.assertIsNone(message)
         self.assertEqual(models, ["gemini-2.5-flash", "gemini-2.5-pro"])
+
+
+class _ConfigureRecorder:
+    def __init__(self, state=None):
+        self.calls = []
+        self.options = {}
+        self.state = state
+
+    def configure(self, **kwargs):
+        self.calls.append(kwargs)
+        self.options.update(kwargs)
+        if "state" in kwargs:
+            self.state = kwargs["state"]
+
+
+class _ValueStub:
+    def __init__(self, value=""):
+        self.value = value
+
+    def get(self):
+        return self.value
+
+    def set(self, value):
+        self.value = value
+
+
+class _TextStub:
+    def __init__(self, content=""):
+        self.content = content
+
+    def get(self, _start="1.0", _end="end"):
+        return self.content
+
+    def delete(self, _start, _end):
+        self.content = ""
+
+    def insert(self, _index, text):
+        self.content += text
+
+
+class AtomicJsonStorageTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp_dir.name)
+
+    def tearDown(self):
+        self.temp_dir.cleanup()
+
+    def test_write_json_replaces_without_leaving_temp_files(self):
+        path = self.root / "data.json"
+        app_files.write_json(path, {"first": 1})
+        app_files.write_json(path, {"second": 2})
+
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8")), {"second": 2})
+        self.assertEqual([item.name for item in self.root.iterdir()], ["data.json"])
+
+    def test_failed_replace_preserves_existing_json_and_cleans_temp(self):
+        path = self.root / "config.json"
+        path.write_text('{"old": true}', encoding="utf-8")
+        with patch.object(
+            app_files.os, "replace", side_effect=OSError("replace failed")
+        ):
+            with self.assertRaises(OSError):
+                app_files.write_json(path, {"new": 1})
+
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8")), {"old": True})
+        self.assertEqual([item.name for item in self.root.iterdir()], ["config.json"])
+
+    def test_corrupt_config_loads_defaults_and_quarantines_original(self):
+        path = self.root / "config.json"
+        corrupt = '{"gemini_api_key": "key",'
+        path.write_text(corrupt, encoding="utf-8")
+
+        with patch.object(config_store, "CONFIG_PATH", path):
+            loaded = config_store.load_config()
+
+        self.assertEqual(loaded["gemini_api_key"], "")
+        self.assertEqual(loaded["lm_studio_base_url"], "http://127.0.0.1:1234")
+        backup = self.root / "config.json.corrupt.bak"
+        self.assertTrue(backup.is_file())
+        self.assertEqual(backup.read_text(encoding="utf-8"), corrupt)
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8")), loaded)
+
+    def test_wrong_type_config_is_quarantined_and_replaced(self):
+        path = self.root / "config.json"
+        corrupt = '["not", "a", "dict"]'
+        path.write_text(corrupt, encoding="utf-8")
+
+        with patch.object(config_store, "CONFIG_PATH", path):
+            loaded = config_store.load_config()
+
+        self.assertIsInstance(loaded, dict)
+        backup = self.root / "config.json.corrupt.bak"
+        self.assertEqual(backup.read_text(encoding="utf-8"), corrupt)
+        self.assertIn("generator_selected_models", loaded)
+
+    def test_repeated_corruption_creates_unique_backups(self):
+        path = self.root / "config.json"
+        with patch.object(config_store, "CONFIG_PATH", path):
+            path.write_text("{bad", encoding="utf-8")
+            config_store.load_config()
+            path.write_text("[]", encoding="utf-8")
+            config_store.load_config()
+
+        self.assertEqual(
+            (self.root / "config.json.corrupt.bak").read_text(encoding="utf-8"),
+            "{bad",
+        )
+        self.assertEqual(
+            (self.root / "config.json.corrupt.2.bak").read_text(encoding="utf-8"),
+            "[]",
+        )
+
+    def test_read_json_safe_handles_os_error_without_crashing(self):
+        default = []
+        with patch.object(
+            app_files, "read_json", side_effect=OSError("permission denied")
+        ):
+            result = app_files.read_json_safe(self.root / "missing.json", default)
+
+        self.assertEqual(result, [])
+        result.append("mutated")
+        self.assertEqual(default, [])
+
+    def test_corrupt_profile_store_is_backed_up_before_new_save(self):
+        path = self.root / "model_profiles.json"
+        corrupt = '{"Gemini":'
+        path.write_text(corrupt, encoding="utf-8")
+        with patch.object(profile_store, "MODEL_PROFILES_PATH", path):
+            self.assertEqual(profile_store.load_profiles(), {})
+            profile_store.save_profile(
+                "Gemini", "gemini-test", "text", {"temperature": 0.4}
+            )
+            profile = profile_store.get_profile("Gemini", "gemini-test", "text")
+
+        self.assertEqual(profile["temperature"], 0.4)
+        backup = self.root / "model_profiles.json.corrupt.bak"
+        self.assertEqual(backup.read_text(encoding="utf-8"), corrupt)
+
+    def test_corrupt_list_json_is_recovered_as_empty_list(self):
+        path = self.root / "cameras.json"
+        corrupt = '["50mm",'
+        path.write_text(corrupt, encoding="utf-8")
+
+        self.assertEqual(app_files.read_json_safe(path, []), [])
+        self.assertEqual(
+            (self.root / "cameras.json.corrupt.bak").read_text(encoding="utf-8"),
+            corrupt,
+        )
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8")), [])
+
+
+class PromptNameValidationTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp_dir.name)
+        self.text_dir = self.root / "system_prompts"
+        self.vision_dir = self.root / "system_prompts_vision"
+        self.text_dir.mkdir()
+        self.vision_dir.mkdir()
+        self.dir_patches = (
+            patch.object(settings_tab, "SYSTEM_PROMPTS_DIR", self.text_dir),
+            patch.object(
+                settings_tab, "VISION_SYSTEM_PROMPTS_DIR", self.vision_dir
+            ),
+        )
+        for patcher in self.dir_patches:
+            patcher.start()
+
+    def tearDown(self):
+        for patcher in reversed(self.dir_patches):
+            patcher.stop()
+        self.temp_dir.cleanup()
+
+    def _host(self, name):
+        host = SettingsTabMixin()
+        host.settings_status = _ConfigureRecorder()
+        host.prompt_name_menu = _ValueStub(name)
+        host.vision_prompt_name_menu = _ValueStub(name)
+        host.prompt_editor = _TextStub()
+        host.vision_prompt_editor = _TextStub()
+        host.refreshes = []
+        host._refresh_prompt_name_options = lambda: host.refreshes.append("names")
+        host._refresh_generator_options = lambda: host.refreshes.append("options")
+        return host
+
+    def test_prompt_name_safety_helper(self):
+        for valid in ("single_prompt", "My Prompt 1.2", "prompt-name", "日本語"):
+            self.assertTrue(is_valid_prompt_name(valid), valid)
+        for invalid in (
+            "",
+            "   ",
+            ".",
+            "..",
+            "../secret",
+            "..\\secret",
+            "sub/dir",
+            "sub\\dir",
+            "bad:name",
+            "bad*name",
+            "bad\nname",
+        ):
+            self.assertFalse(is_valid_prompt_name(invalid), repr(invalid))
+
+    def test_load_and_delete_reject_traversal_names(self):
+        secret = self.root / "secret.txt"
+        secret.write_text("do not touch", encoding="utf-8")
+        for unsafe_name in ("../secret", "..\\secret", ".."):
+            with self.subTest(unsafe_name=unsafe_name):
+                host = self._host(unsafe_name)
+                SettingsTabMixin._load_prompt(host, "text")
+                self.assertEqual(
+                    host.settings_status.options.get("text"), PROMPT_NAME_ERROR
+                )
+                self.assertEqual(host.prompt_editor.content, "")
+
+                with patch.object(
+                    settings_tab.messagebox, "askyesno"
+                ) as ask_yes_no:
+                    SettingsTabMixin._delete_prompt(host, "text")
+                ask_yes_no.assert_not_called()
+                self.assertEqual(
+                    host.settings_status.options.get("text"), PROMPT_NAME_ERROR
+                )
+        self.assertEqual(secret.read_text(encoding="utf-8"), "do not touch")
+
+    def test_save_prompt_rejects_traversal_names(self):
+        host = self._host("../evil")
+        host.prompt_editor.content = "new prompt"
+        with patch.object(settings_tab.messagebox, "askyesno") as ask_yes_no:
+            SettingsTabMixin._save_prompt(host, "text")
+
+        ask_yes_no.assert_not_called()
+        self.assertFalse((self.root / "evil.txt").exists())
+        self.assertEqual(
+            host.settings_status.options.get("text"), PROMPT_NAME_ERROR
+        )
+
+    def test_valid_prompt_load_and_delete_still_work(self):
+        prompt_path = self.text_dir / "GoodPrompt.txt"
+        prompt_path.write_text("Loaded instructions\n", encoding="utf-8")
+        host = self._host("GoodPrompt")
+
+        SettingsTabMixin._load_prompt(host, "text")
+        self.assertEqual(host.prompt_editor.content, "Loaded instructions\n")
+
+        with patch.object(settings_tab.messagebox, "askyesno", return_value=True):
+            SettingsTabMixin._delete_prompt(host, "text")
+
+        self.assertFalse(prompt_path.exists())
+        self.assertEqual(host.prompt_name_menu.get(), "")
+        self.assertEqual(host.prompt_editor.content, "")
+        self.assertEqual(host.refreshes, ["names", "options"])
+        self.assertEqual(
+            host.settings_status.options.get("text"), "Deleted GoodPrompt.txt"
+        )
+
+
+class SettingsSaveTests(unittest.TestCase):
+    def _host(self, config_data=None, lm_url="http://127.0.0.1:1234"):
+        host = SettingsTabMixin()
+        host.config_data = (
+            dict(config_data) if config_data is not None else {}
+        )
+        host.gemini_key_entry = _ValueStub("gem-key")
+        host.groq_key_entry = _ValueStub("groq-key")
+        host.lm_studio_url_entry = _ValueStub(lm_url)
+        host.comfyui_url_entry = _ValueStub("http://127.0.0.1:8188")
+        host.forge_url_entry = _ValueStub("http://127.0.0.1:7860")
+        host.available_models = {
+            "Gemini": ["gemini-2.5-flash"],
+            "Groq": [],
+            LOCAL_ENGINE: [],
+        }
+        host.settings_status = _ConfigureRecorder()
+        host.after_calls = []
+        host._refresh_lm_studio_status = lambda: None
+        host.after = lambda delay, callback, *args: host.after_calls.append(
+            (delay, callback, args)
+        )
+        host._collect_ui_state = lambda: {"force_single_line": True}
+        host._selection_state_payload = lambda: {
+            "engine": "Gemini",
+            "selected_api_model": "gemini-2.5-flash",
+            "selected_api_models": {
+                "Gemini": "gemini-2.5-flash",
+                "Groq": "",
+                LOCAL_ENGINE: "",
+            },
+            "generator_engine": "Gemini",
+            "generator_model": "gemini-2.5-flash",
+            "vision_engine": "Groq",
+            "vision_model": "",
+            "generator_selected_models": {
+                "Gemini": "gemini-2.5-flash",
+                "Groq": "",
+                LOCAL_ENGINE: "",
+            },
+            "vision_selected_models": {
+                "Gemini": "",
+                "Groq": "",
+                LOCAL_ENGINE: "",
+            },
+        }
+        return host
+
+    def test_save_settings_preserves_existing_and_unknown_keys(self):
+        host = self._host(
+            {
+                "gemini_api_key": "old-key",
+                "custom_future_key": {"nested": [1, 2]},
+                "legacy_feature_flag": True,
+            },
+            lm_url="http://127.0.0.1:9999",
+        )
+        with patch.object(settings_tab, "save_config") as save_config:
+            host._save_settings()
+
+        saved = save_config.call_args.args[0]
+        self.assertEqual(saved["custom_future_key"], {"nested": [1, 2]})
+        self.assertTrue(saved["legacy_feature_flag"])
+        self.assertEqual(saved["gemini_api_key"], "gem-key")
+        self.assertEqual(saved["lm_studio_base_url"], "http://127.0.0.1:9999")
+        self.assertEqual(saved["ui_state"], {"force_single_line": True})
+        self.assertEqual(host.config_data["custom_future_key"], {"nested": [1, 2]})
+        self.assertEqual(len(host.after_calls), 1)
+
+    def test_save_settings_failure_does_not_mutate_in_memory_config(self):
+        original = {
+            "gemini_api_key": "old-key",
+            "custom_future_key": "keep-me",
+        }
+        host = self._host(original)
+        with patch.object(
+            settings_tab, "save_config", side_effect=OSError("disk full")
+        ):
+            host._save_settings()
+
+        self.assertEqual(host.config_data, original)
+        self.assertIn(
+            "Could not save settings", host.settings_status.options["text"]
+        )
+        self.assertEqual(host.after_calls, [])
+
+    def test_save_settings_rejects_malformed_lm_studio_urls(self):
+        for malformed in (
+            "http://127.0.0.1:abc",
+            "http://127.0.0.1:99999",
+            "http://[::1",
+            "not a url",
+            "ftp://127.0.0.1:1234",
+        ):
+            with self.subTest(url=malformed):
+                host = self._host({"custom": "keep"}, lm_url=malformed)
+                with patch.object(settings_tab, "save_config") as save_config:
+                    host._save_settings()
+
+                save_config.assert_not_called()
+                self.assertIn(
+                    "valid LM Studio URL",
+                    host.settings_status.options["text"],
+                )
+                self.assertEqual(host.config_data, {"custom": "keep"})
+                self.assertEqual(host.after_calls, [])
+
+
+class _ModelFetchHost(ModelSelectorMixin):
+    def __init__(
+        self,
+        available_models,
+        generator_models=None,
+        vision_models=None,
+    ):
+        self.available_models = available_models
+        self.engine_menu = _ValueStub("Gemini")
+        self.image_engine_menu = _ValueStub("Gemini")
+        self.api_model_menu = _MenuRecorder()
+        self.image_api_model_menu = _MenuRecorder()
+        self.api_model_menu.configure(values=[MODEL_PLACEHOLDER])
+        self.api_model_menu.set(MODEL_PLACEHOLDER)
+        self.image_api_model_menu.configure(values=[MODEL_PLACEHOLDER])
+        self.image_api_model_menu.set(MODEL_PLACEHOLDER)
+        self.generator_selected_models = dict(generator_models or {})
+        self.vision_selected_models = dict(vision_models or {})
+        self.saved_generator_api_model = None
+        self.saved_generator_api_engine = None
+        self.saved_vision_api_model = None
+        self.saved_vision_api_engine = None
+        self.generator_fetch_button = _ConfigureRecorder()
+        self.image_fetch_button = _ConfigureRecorder()
+        self.status_label = _ConfigureRecorder()
+        self.image_status_label = _ConfigureRecorder()
+        self.profile_refreshes = []
+
+    def _refresh_profile(self, mode, sync_temperature=None):
+        self.profile_refreshes.append((mode, sync_temperature))
+
+
+class ModelFetchFailureTests(unittest.TestCase):
+    def test_failed_fetch_preserves_cached_options_and_selection(self):
+        cached = ["gemini-2.5-flash", "gemini-2.5-pro"]
+        host = _ModelFetchHost(
+            {"Gemini": list(cached), "Groq": [], LOCAL_ENGINE: []},
+            generator_models={"Gemini": "gemini-2.5-pro"},
+            vision_models={"Gemini": "gemini-2.5-flash"},
+        )
+
+        host._on_models_error("Gemini", RuntimeError("offline"), "generator")
+
+        self.assertEqual(host.available_models["Gemini"], cached)
+        self.assertEqual(host.api_model_menu.values, cached)
+        self.assertEqual(host.api_model_menu.get(), "gemini-2.5-pro")
+        self.assertEqual(host.image_api_model_menu.values, cached)
+        self.assertEqual(host.image_api_model_menu.get(), "gemini-2.5-flash")
+        self.assertIn(
+            "Could not fetch Gemini models: offline",
+            host.status_label.options["text"],
+        )
+        self.assertEqual(host.generator_fetch_button.state, "normal")
+        self.assertEqual(host.image_fetch_button.state, "normal")
+        self.assertIn(("text", False), host.profile_refreshes)
+        self.assertIn(("vision", False), host.profile_refreshes)
+
+    def test_empty_fetch_result_preserves_cached_options_and_selection(self):
+        cached = ["gemini-2.5-flash"]
+        host = _ModelFetchHost(
+            {"Gemini": list(cached), "Groq": [], LOCAL_ENGINE: []},
+            generator_models={"Gemini": "gemini-2.5-flash"},
+            vision_models={"Gemini": "gemini-2.5-flash"},
+        )
+
+        host._on_models_fetched(
+            "Gemini", [], "No Gemini models were returned.", "generator"
+        )
+
+        self.assertEqual(host.available_models["Gemini"], cached)
+        self.assertEqual(host.api_model_menu.values, cached)
+        self.assertEqual(host.api_model_menu.get(), "gemini-2.5-flash")
+        self.assertEqual(host.image_api_model_menu.values, cached)
+        self.assertIn(
+            "No Gemini models were returned.",
+            host.status_label.options["text"],
+        )
+
+    def test_failed_fetch_without_cached_models_keeps_placeholder(self):
+        host = _ModelFetchHost(
+            {"Gemini": [], "Groq": [], LOCAL_ENGINE: []}
+        )
+
+        host._on_models_error("Gemini", RuntimeError("offline"), "generator")
+
+        self.assertEqual(host.api_model_menu.values, [MODEL_PLACEHOLDER])
+        self.assertEqual(host.api_model_menu.get(), MODEL_PLACEHOLDER)
+        self.assertEqual(host.image_api_model_menu.values, [MODEL_PLACEHOLDER])
+        self.assertEqual(host.image_api_model_menu.get(), MODEL_PLACEHOLDER)
+
+
+class _InvalidJsonResponse(FakeResponse):
+    def __init__(self, status_code=200):
+        super().__init__(None, status_code=status_code)
+
+    def json(self):
+        raise ValueError("Expecting value")
+
+
+class GeminiMalformedResponseTests(unittest.TestCase):
+    def test_thought_parts_are_filtered_from_generated_prompt(self):
+        response = FakeResponse(
+            {
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {"text": "secret reasoning", "thought": True},
+                                {"text": "visible part"},
+                                {"text": "final prompt", "thought": False},
+                            ]
+                        }
+                    }
+                ]
+            }
+        )
+        with patch.object(llm_client.requests, "post", return_value=response):
+            result = llm_client.request_generated_prompt(
+                "Gemini", "key", "gemini-2.5-flash", "USER"
+            )
+
+        self.assertEqual(result, "visible part\nfinal prompt")
+        self.assertNotIn("secret reasoning", result)
+
+    def test_malformed_200_retries_then_fails_over(self):
+        responses = [_InvalidJsonResponse() for _ in range(4)] + [
+            gemini_ok_response("fallback prompt")
+        ]
+        sleeps, statuses = [], []
+        with patch.object(
+            llm_client.requests, "post", side_effect=responses
+        ) as post:
+            result = llm_client.request_generated_prompt(
+                "Gemini",
+                "key",
+                "gemini-2.5-pro",
+                "USER",
+                fallback_models=["gemini-2.5-flash"],
+                status_callback=statuses.append,
+                sleep_fn=sleeps.append,
+                jitter_fn=lambda low, high: 0.0,
+                return_model=True,
+            )
+
+        self.assertEqual(result[0], "fallback prompt")
+        self.assertEqual(result[3], "gemini-2.5-flash")
+        self.assertEqual(post.call_count, 5)
+        self.assertEqual(sleeps, [2.0, 4.0, 8.0])
+        self.assertEqual(
+            statuses,
+            [
+                "Gemini invalid response, retrying (1/3)...",
+                "Gemini invalid response, retrying (2/3)...",
+                "Gemini invalid response, retrying (3/3)...",
+                "Switching to fallback model gemini-2.5-flash...",
+            ],
+        )
+
+    def test_empty_or_blocked_200_payloads_retry_then_fail_over(self):
+        bad_payloads = (
+            {"candidates": []},
+            {"candidates": ["not a dict"]},
+            {"candidates": [{"content": "not a dict"}]},
+            {"candidates": [{"content": {"parts": []}}]},
+            {"candidates": [{"content": {"parts": [{"text": "   "}]}}]},
+            {"promptFeedback": {"blockReason": "SAFETY"}},
+        )
+        for bad_payload in bad_payloads:
+            with self.subTest(payload=bad_payload):
+                responses = [
+                    FakeResponse(bad_payload) for _ in range(4)
+                ] + [gemini_ok_response("fallback prompt")]
+                sleeps = []
+                with patch.object(
+                    llm_client.requests, "post", side_effect=responses
+                ) as post:
+                    result = llm_client.request_generated_prompt(
+                        "Gemini",
+                        "key",
+                        "gemini-2.5-pro",
+                        "USER",
+                        fallback_models=["gemini-2.5-flash"],
+                        sleep_fn=sleeps.append,
+                        jitter_fn=lambda low, high: 0.0,
+                        return_model=True,
+                    )
+
+                self.assertEqual(result[0], "fallback prompt")
+                self.assertEqual(result[3], "gemini-2.5-flash")
+                self.assertEqual(post.call_count, 5)
+                self.assertEqual(sleeps, [2.0, 4.0, 8.0])
+
+    def test_malformed_200_without_fallback_raises_gemini_api_error(self):
+        responses = [_InvalidJsonResponse() for _ in range(4)]
+        sleeps = []
+        with patch.object(
+            llm_client.requests, "post", side_effect=responses
+        ) as post:
+            with self.assertRaises(llm_client.GeminiAPIError) as ctx:
+                llm_client.request_generated_prompt(
+                    "Gemini",
+                    "key",
+                    "gemini-2.5-pro",
+                    "USER",
+                    sleep_fn=sleeps.append,
+                    jitter_fn=lambda low, high: 0.0,
+                )
+
+        self.assertEqual(post.call_count, 4)
+        self.assertEqual(sleeps, [2.0, 4.0, 8.0])
+        self.assertIn("invalid response", str(ctx.exception))
+
+    def test_blocked_prompt_feedback_message_reaches_final_error(self):
+        responses = [
+            FakeResponse({"promptFeedback": {"blockReason": "SAFETY"}})
+            for _ in range(4)
+        ]
+        with patch.object(
+            llm_client.requests, "post", side_effect=responses
+        ):
+            with self.assertRaises(llm_client.GeminiAPIError) as ctx:
+                llm_client.request_generated_prompt(
+                    "Gemini",
+                    "key",
+                    "gemini-2.5-pro",
+                    "USER",
+                    sleep_fn=lambda _delay: None,
+                    jitter_fn=lambda low, high: 0.0,
+                )
+
+        self.assertIn("Gemini blocked the request: SAFETY.", str(ctx.exception))
+
+
+class ProfileFiniteNumberTests(unittest.TestCase):
+    def test_non_finite_profile_numbers_fall_back_to_defaults(self):
+        expected = profile_store.default_profile(LOCAL_ENGINE, "text")
+        profile = profile_store.merge_profile(
+            {
+                "temperature": float("nan"),
+                "top_p": float("inf"),
+                "presence_penalty": float("-inf"),
+                "min_p": float("nan"),
+                "repeat_penalty": float("inf"),
+            },
+            LOCAL_ENGINE,
+            "text",
+        )
+
+        self.assertEqual(profile, expected)
+
+    def test_non_finite_presence_penalty_is_not_sent_in_request_kwargs(self):
+        kwargs = profile_store.profile_request_kwargs(
+            "Groq",
+            {
+                "temperature": 0.5,
+                "top_p": 0.9,
+                "max_tokens": 100,
+                "presence_penalty": float("nan"),
+            },
+        )
+
+        self.assertNotIn("presence_penalty", kwargs)
+
+    def test_non_finite_values_in_profile_file_use_defaults(self):
+        with tempfile.TemporaryDirectory() as temp_name:
+            path = Path(temp_name) / "model_profiles.json"
+            path.write_text(
+                '{"Local (LM Studio)": {"model": {"text": '
+                '{"temperature": NaN, "top_p": Infinity}}}}',
+                encoding="utf-8",
+            )
+            with patch.object(profile_store, "MODEL_PROFILES_PATH", path):
+                profile = profile_store.get_profile(
+                    LOCAL_ENGINE, "model", "text"
+                )
+
+        self.assertEqual(profile["temperature"], 0.7)
+        self.assertEqual(profile["top_p"], 0.95)
+
+
+class _LMStatusHost(LMStudioMixin):
+    def __init__(self):
+        self._closing = False
+        self._lm_studio_status_check_in_progress = True
+        self.scheduled = []
+
+    def _schedule_ui(self, delay, callback, *args):
+        self.scheduled.append((delay, callback, args))
+
+
+class LmStudioSafetyTests(unittest.TestCase):
+    def test_lm_studio_endpoint_handles_supported_and_malformed_urls(self):
+        cases = (
+            ("http://127.0.0.1:1234", "127.0.0.1:1234"),
+            ("https://localhost", "localhost"),
+            ("http://127.0.0.1:abc", "http://127.0.0.1:abc"),
+            ("http://127.0.0.1:99999", "http://127.0.0.1:99999"),
+            ("http://[::1", "http://[::1"),
+        )
+        for url, expected in cases:
+            with self.subTest(url=url):
+                with patch.object(
+                    lm_studio_panel,
+                    "get_lm_studio_base_url",
+                    return_value=url,
+                ):
+                    self.assertEqual(lm_studio_endpoint(), expected)
+
+    def test_describe_error_handles_malformed_url_without_raising(self):
+        with patch.object(
+            lm_studio_panel,
+            "get_lm_studio_base_url",
+            return_value="http://127.0.0.1:abc",
+        ):
+            message = describe_lm_studio_error(
+                requests.exceptions.ConnectionError("offline")
+            )
+
+        self.assertTrue(message.startswith("Offline"), message)
+        self.assertIn("http://127.0.0.1:abc", message)
+
+    def test_status_worker_clears_flag_on_connection_error(self):
+        host = _LMStatusHost()
+        with patch.object(
+            lm_studio_panel,
+            "get_lm_studio_loaded_models",
+            side_effect=requests.exceptions.ConnectionError("down"),
+        ), patch.object(
+            lm_studio_panel,
+            "get_lm_studio_base_url",
+            return_value="http://127.0.0.1:abc",
+        ):
+            host._lm_studio_status_worker()
+
+        self.assertFalse(host._lm_studio_status_check_in_progress)
+        self.assertEqual(len(host.scheduled), 1)
+        _, callback, args = host.scheduled[0]
+        self.assertEqual(callback.__name__, "_finish_lm_studio_status_refresh")
+        self.assertIn("Offline", args[0])
+        self.assertEqual(args[1], "red")
+
+    def test_status_worker_clears_flag_in_finally_when_schedule_fails(self):
+        host = _LMStatusHost()
+        host._schedule_ui = Mock(side_effect=RuntimeError("window closed"))
+        with patch.object(
+            lm_studio_panel, "get_lm_studio_loaded_models", return_value=[]
+        ):
+            with self.assertRaises(RuntimeError):
+                host._lm_studio_status_worker()
+
+        self.assertFalse(host._lm_studio_status_check_in_progress)
+
+    def test_status_worker_handles_unexpected_errors_and_clears_flag(self):
+        host = _LMStatusHost()
+        with patch.object(
+            lm_studio_panel,
+            "get_lm_studio_loaded_models",
+            side_effect=RuntimeError("boom"),
+        ):
+            host._lm_studio_status_worker()
+
+        self.assertFalse(host._lm_studio_status_check_in_progress)
+        self.assertEqual(host.scheduled[0][2][0], "boom")
+        self.assertEqual(host.scheduled[0][2][1], "red")
+
+    def test_lm_studio_url_validation_helper(self):
+        self.assertTrue(is_valid_lm_studio_url("http://127.0.0.1:1234"))
+        self.assertTrue(is_valid_lm_studio_url("https://localhost"))
+        for malformed in (
+            "http://127.0.0.1:abc",
+            "http://[::1",
+            "http://127.0.0.1:99999",
+            "not a url",
+            "ftp://127.0.0.1:1234",
+        ):
+            with self.subTest(url=malformed):
+                self.assertFalse(is_valid_lm_studio_url(malformed))
+
+
+class _AfterWidget:
+    def __init__(self, closing=False, error=None):
+        self._closing = closing
+        self.error = error
+        self.calls = []
+
+    def after(self, delay, callback, *args):
+        if self.error is not None:
+            raise self.error
+        self.calls.append((delay, callback, args))
+
+
+class ClosingSafeSchedulingTests(unittest.TestCase):
+    def test_schedule_ui_callback_skips_closing_and_swallows_tk_errors(self):
+        callback = lambda: None
+        open_widget = _AfterWidget()
+        self.assertTrue(schedule_ui_callback(open_widget, 50, callback, 1))
+        self.assertEqual(open_widget.calls, [(50, callback, (1,))])
+
+        closing_widget = _AfterWidget(closing=True)
+        self.assertFalse(schedule_ui_callback(closing_widget, 0, callback))
+        self.assertEqual(closing_widget.calls, [])
+
+        for error in (
+            RuntimeError("main thread is not in main loop"),
+            tkinter.TclError("application has been destroyed"),
+            ValueError("invalid command name"),
+        ):
+            with self.subTest(error=type(error).__name__):
+                widget = _AfterWidget(error=error)
+                self.assertFalse(schedule_ui_callback(widget, 0, callback))
+
+    def test_mixin_schedule_ui_skips_after_when_closing(self):
+        host = _FakeGeneratorCancelHost()
+        host._closing = True
+        self.assertFalse(host._schedule_ui(0, lambda: None))
+        self.assertEqual(host.after_jobs, [])
+
+    def test_generator_worker_error_during_teardown_does_not_schedule_tk(self):
+        host = _FakeGeneratorCancelHost()
+        host._closing = True
+        cancel_event = host._begin_generation("generator")
+        with patch.object(
+            generator_tab,
+            "request_generated_prompt",
+            side_effect=requests.exceptions.ConnectionError("down"),
+        ):
+            host._generation_worker(
+                "Groq",
+                "key",
+                "model",
+                {"system": "", "user": "idea"},
+                "idea",
+                {"temperature": 0.7, "auto_unload": False},
+                True,
+                False,
+                None,
+                cancel_event,
+            )
+        self.assertEqual(host.after_jobs, [])
+        self.assertEqual(host.errors, [])
+
+    def test_model_fetch_worker_skips_ui_callback_when_closing(self):
+        host = _ModelFetchHost({"Gemini": []})
+        host._closing = True
+        host.after = Mock(side_effect=AssertionError("should not schedule"))
+        with patch(
+            "promptwriter.ui.model_selector.fetch_provider_models",
+            return_value=(["gemini-2.5-flash"], None),
+        ):
+            host._fetch_models_worker("Gemini", "key", "generator")
+        host.after.assert_not_called()
+
+
+class LocalGenerationCoordinatorTests(unittest.TestCase):
+    def test_register_claim_and_owner_token_behavior(self):
+        coordinator = LocalGenerationCoordinator()
+        token = object()
+        coordinator.register(token)
+        self.assertTrue(coordinator.has_active())
+        self.assertEqual(coordinator.claim_unload(), "active")
+        self.assertIsNone(coordinator.claim_unload(owner_token=token))
+        self.assertEqual(coordinator.claim_unload(owner_token=token), "busy")
+        self.assertEqual(coordinator.claim_unload(), "active")
+        coordinator.unregister(token)
+        self.assertEqual(coordinator.claim_unload(), "busy")
+        coordinator.finish_unload()
+        self.assertFalse(coordinator.has_active())
+        self.assertIsNone(coordinator.claim_unload())
+        coordinator.finish_unload()
+
+    def test_wait_for_unload_wakes_after_finish(self):
+        coordinator = LocalGenerationCoordinator()
+        self.assertIsNone(coordinator.claim_unload())
+        finished = threading.Event()
+
+        def wait():
+            coordinator.wait_for_unload()
+            finished.set()
+
+        worker = threading.Thread(target=wait, daemon=True)
+        worker.start()
+        try:
+            self.assertFalse(finished.wait(0.1))
+            coordinator.finish_unload()
+            self.assertTrue(finished.wait(1))
+        finally:
+            coordinator.finish_unload()
+            worker.join(1)
+
+    def test_wait_for_unload_is_cancellable(self):
+        coordinator = LocalGenerationCoordinator()
+        self.assertIsNone(coordinator.claim_unload())
+        cancel_event = threading.Event()
+        cancel_event.set()
+        try:
+            with self.assertRaises(llm_client.GenerationCancelled):
+                coordinator.wait_for_unload(cancel_event)
+        finally:
+            coordinator.finish_unload()
+
+    def test_lazy_coordinator_is_shared_per_host(self):
+        host = SimpleNamespace()
+        first = get_local_generation_coordinator(host)
+        second = get_local_generation_coordinator(host)
+        self.assertIs(first, second)
+
+
+class LmStudioApiCancellationTests(unittest.TestCase):
+    def test_pre_cancelled_ensure_model_loaded_makes_no_http_calls(self):
+        cancel_event = threading.Event()
+        cancel_event.set()
+        with patch.object(lm_studio_api.requests, "get") as get, patch.object(
+            lm_studio_api.requests, "post"
+        ) as post:
+            with self.assertRaises(llm_client.GenerationCancelled):
+                lm_studio_api.ensure_model_loaded(
+                    "local-model", context_length=8192, cancel_event=cancel_event
+                )
+        get.assert_not_called()
+        post.assert_not_called()
+
+    def test_cancel_after_models_get_prevents_load_request(self):
+        cancel_event = threading.Event()
+        models = FakeResponse(
+            {
+                "models": [
+                    {
+                        "key": "local-model",
+                        "display_name": "Local Model",
+                        "loaded_instances": [],
+                    }
+                ]
+            }
+        )
+
+        def fake_get(*_args, **_kwargs):
+            cancel_event.set()
+            return models
+
+        with patch.object(
+            lm_studio_api.requests, "get", side_effect=fake_get
+        ), patch.object(lm_studio_api.requests, "post") as post:
+            with self.assertRaises(llm_client.GenerationCancelled):
+                lm_studio_api.ensure_model_loaded(
+                    "local-model",
+                    context_length=4096,
+                    cancel_event=cancel_event,
+                )
+        post.assert_not_called()
+
+    def test_cancel_during_unload_stops_before_next_instance(self):
+        cancel_event = threading.Event()
+        models = FakeResponse(
+            {
+                "models": [
+                    {
+                        "key": "local-model",
+                        "display_name": "Local Model",
+                        "loaded_instances": [],
+                    },
+                    {
+                        "key": "other-model",
+                        "display_name": "Other Model",
+                        "loaded_instances": [
+                            {"id": "other-1"},
+                            {"id": "other-2"},
+                        ],
+                    },
+                ]
+            }
+        )
+
+        def fake_post(*_args, **_kwargs):
+            cancel_event.set()
+            return FakeResponse({})
+
+        with patch.object(
+            lm_studio_api.requests, "get", return_value=models
+        ), patch.object(
+            lm_studio_api.requests, "post", side_effect=fake_post
+        ) as post:
+            with self.assertRaises(llm_client.GenerationCancelled):
+                lm_studio_api.ensure_model_loaded(
+                    "local-model",
+                    context_length=None,
+                    cancel_event=cancel_event,
+                )
+        self.assertEqual(post.call_count, 1)
+
+    def test_load_model_cancellation_before_and_after_request(self):
+        cancel_event = threading.Event()
+        cancel_event.set()
+        with patch.object(lm_studio_api.requests, "post") as post:
+            with self.assertRaises(llm_client.GenerationCancelled):
+                lm_studio_api.load_model(
+                    "local-model", context_length=4096, cancel_event=cancel_event
+                )
+        post.assert_not_called()
+
+        cancel_during = threading.Event()
+
+        def fake_post(*_args, **_kwargs):
+            cancel_during.set()
+            return FakeResponse({})
+
+        with patch.object(
+            lm_studio_api.requests, "post", side_effect=fake_post
+        ) as post:
+            with self.assertRaises(llm_client.GenerationCancelled):
+                lm_studio_api.load_model(
+                    "local-model",
+                    context_length=4096,
+                    cancel_event=cancel_during,
+                )
+        self.assertEqual(post.call_count, 1)
+
+    def test_pre_cancelled_unload_makes_no_http_calls(self):
+        cancel_event = threading.Event()
+        cancel_event.set()
+        with patch.object(lm_studio_api.requests, "get") as get, patch.object(
+            lm_studio_api.requests, "post"
+        ) as post:
+            with self.assertRaises(llm_client.GenerationCancelled):
+                lm_studio_api.unload_lm_studio_models(cancel_event=cancel_event)
+        get.assert_not_called()
+        post.assert_not_called()
+
+
+class _VRAMWorkerHost(VRAMMixin, GenerationCancelMixin):
+    def __init__(self):
+        self.events = {"generator": None, "image": None}
+        self.statuses = []
+
+    def _generation_cancel_event(self, context):
+        return self.events.get(context)
+
+    def _schedule_ui(self, _delay, callback, *args):
+        callback(*args)
+        return True
+
+    def _set_generation_status(self, context, text, color):
+        self.statuses.append((context, text, color))
+
+
+class WorkerPreflightCancellationTests(unittest.TestCase):
+    def test_external_vram_worker_cancelled_during_release_wait(self):
+        cancel_event = _FakeCancelEvent(trigger_on_wait=True)
+        host = _VRAMWorkerHost()
+        host.events["generator"] = cancel_event
+        with patch.object(
+            vram_ui, "free_external_vram_from_config", return_value=["model"]
+        ):
+            with self.assertRaises(llm_client.GenerationCancelled):
+                host._free_external_vram_in_worker("generator")
+        self.assertEqual(
+            cancel_event.wait_delays, [vram_ui.VRAM_RELEASE_WAIT_SECONDS]
+        )
+        self.assertEqual(
+            host.statuses,
+            [("generator", "Unloading ComfyUI / Forge Neo VRAM...", "gray")],
+        )
+
+    def test_external_vram_worker_pre_cancelled_skips_unloading(self):
+        cancel_event = threading.Event()
+        cancel_event.set()
+        host = _VRAMWorkerHost()
+        host.events["generator"] = cancel_event
+        with patch.object(
+            vram_ui, "free_external_vram_from_config"
+        ) as free_vram:
+            with self.assertRaises(llm_client.GenerationCancelled):
+                host._free_external_vram_in_worker("generator")
+        free_vram.assert_not_called()
+        self.assertEqual(host.statuses, [])
+
+    def test_external_vram_worker_normal_path_reports_generating(self):
+        host = _VRAMWorkerHost()
+        host.events["generator"] = threading.Event()
+        with patch.object(
+            vram_ui, "free_external_vram_from_config", return_value=[]
+        ):
+            self.assertEqual(host._free_external_vram_in_worker("generator"), [])
+        self.assertEqual(
+            host.statuses,
+            [
+                ("generator", "Unloading ComfyUI / Forge Neo VRAM...", "gray"),
+                ("generator", "Generating...", "gray"),
+            ],
+        )
+
+    def test_generator_local_worker_cancelled_during_ensure_model_loaded(self):
+        host = _FakeGeneratorCancelHost()
+        cancel_event = host._begin_generation("generator")
+        host._register_local_generation(cancel_event)
+
+        def fake_ensure(_model, context_length=None, cancel_event=None):
+            cancel_event.set()
+            return False
+
+        with patch.object(
+            generator_tab, "ensure_model_loaded", side_effect=fake_ensure
+        ) as ensure, patch.object(
+            generator_tab, "request_generated_prompt"
+        ) as request:
+            host._generation_worker(
+                LOCAL_ENGINE,
+                "local-key",
+                "local-model",
+                {"system": "", "user": "idea"},
+                "idea",
+                {
+                    "temperature": 0.7,
+                    "auto_unload": False,
+                    "context_length": None,
+                },
+                True,
+                False,
+                None,
+                cancel_event,
+            )
+        ensure.assert_called_once()
+        request.assert_not_called()
+        self.assertFalse(host._has_active_local_generation())
+        self.assertEqual(len(host.after_jobs), 1)
+        host.flush_after()
+        self.assertEqual(
+            host.status_label.options["text"], "Generation cancelled."
+        )
+        self.assertIsNone(host._generation_cancel_event("generator"))
+
+    def test_generator_worker_waits_for_in_progress_unload_before_loading(self):
+        host = _FakeGeneratorCancelHost()
+        coordinator = get_local_generation_coordinator(host)
+        self.assertIsNone(coordinator.claim_unload())
+        cancel_event = host._begin_generation("generator")
+        host._register_local_generation(cancel_event)
+        ensure_called = threading.Event()
+
+        def fake_ensure(*_args, **_kwargs):
+            ensure_called.set()
+            return False
+
+        worker = threading.Thread(
+            target=host._generation_worker,
+            args=(
+                LOCAL_ENGINE,
+                "local-key",
+                "local-model",
+                {"system": "", "user": "idea"},
+                "idea",
+                {
+                    "temperature": 0.7,
+                    "auto_unload": False,
+                    "context_length": None,
+                },
+                True,
+                False,
+                None,
+                cancel_event,
+            ),
+        )
+        try:
+            with patch.object(
+                generator_tab, "ensure_model_loaded", side_effect=fake_ensure
+            ) as ensure, patch.object(
+                generator_tab,
+                "request_generated_prompt",
+                return_value=("prompt", None, 0, "local-model"),
+            ):
+                worker.start()
+                self.assertFalse(ensure_called.wait(0.15))
+                coordinator.finish_unload()
+                worker.join(2)
+                self.assertFalse(worker.is_alive())
+                self.assertTrue(ensure_called.is_set())
+                ensure.assert_called_once()
+        finally:
+            coordinator.finish_unload()
+            coordinator.unregister(cancel_event)
+            worker.join(1)
+
+    def test_generator_worker_unregisters_own_token_before_auto_unload(self):
+        host = _FakeGeneratorCancelHost()
+        cancel_event = host._begin_generation("generator")
+        host._register_local_generation(cancel_event)
+        observed = []
+
+        def fake_auto_unload():
+            observed.append(host._has_active_local_generation())
+
+        host._auto_unload_lm_studio_model = fake_auto_unload
+        with patch.object(
+            generator_tab, "ensure_model_loaded", return_value=False
+        ), patch.object(
+            generator_tab,
+            "request_generated_prompt",
+            return_value=("prompt", None, 0, "local-model"),
+        ):
+            host._generation_worker(
+                LOCAL_ENGINE,
+                "local-key",
+                "local-model",
+                {"system": "", "user": "idea"},
+                "idea",
+                {
+                    "temperature": 0.7,
+                    "auto_unload": True,
+                    "context_length": None,
+                },
+                True,
+                False,
+                None,
+                cancel_event,
+            )
+        self.assertEqual(observed, [False])
+        self.assertFalse(host._has_active_local_generation())
+        self.assertEqual(len(host.after_jobs), 1)
+
+    def test_image_worker_cancelled_after_optimize_skips_request(self):
+        host = _FakeImageCancelHost()
+        cancel_event = host._begin_generation("image")
+        host._register_local_generation(cancel_event)
+
+        def fake_optimize(_path):
+            cancel_event.set()
+            return "image-data"
+
+        with patch.object(
+            image_tab, "ensure_model_loaded", return_value=False
+        ), patch.object(
+            image_tab, "optimize_image_for_api", side_effect=fake_optimize
+        ) as optimize, patch.object(
+            image_tab, "request_generated_prompt"
+        ) as request:
+            host._image_generation_worker(
+                LOCAL_ENGINE,
+                "local-key",
+                "vision-model",
+                {"system": "", "user": "describe"},
+                "image.png",
+                "",
+                0.1,
+                False,
+                "context",
+                {
+                    "temperature": 0.1,
+                    "auto_unload": False,
+                    "context_length": None,
+                },
+                True,
+                False,
+                None,
+                cancel_event,
+            )
+        optimize.assert_called_once_with("image.png")
+        request.assert_not_called()
+        self.assertFalse(host._has_active_local_generation())
+        host.flush_after()
+        self.assertEqual(
+            host.image_status_label.options["text"], "Generation cancelled."
+        )
+        self.assertEqual(host.select_image_button.options["state"], "normal")
+
+    def test_image_worker_cancelled_while_waiting_for_unload(self):
+        host = _FakeImageCancelHost()
+        cancel_event = host._begin_generation("image")
+        host._register_local_generation(cancel_event)
+        with patch.object(
+            host,
+            "_wait_for_lm_studio_unload",
+            side_effect=llm_client.GenerationCancelled("Generation cancelled."),
+        ), patch.object(image_tab, "optimize_image_for_api") as optimize:
+            host._image_generation_worker(
+                LOCAL_ENGINE,
+                "local-key",
+                "local-model",
+                {"system": "", "user": "describe"},
+                "image.png",
+                "",
+                0.1,
+                False,
+                "context",
+                {
+                    "temperature": 0.1,
+                    "auto_unload": False,
+                    "context_length": None,
+                },
+                True,
+                False,
+                None,
+                cancel_event,
+            )
+        optimize.assert_not_called()
+        self.assertFalse(host._has_active_local_generation())
+        host.flush_after()
+        self.assertEqual(
+            host.image_status_label.options["text"], "Generation cancelled."
+        )
+
+
+class _LayoutWidget(_FakeWidget):
+    def __init__(self, **options):
+        super().__init__(**options)
+        self.grid_calls = 0
+        self.grid_remove_calls = 0
+
+    def grid(self):
+        self.grid_calls += 1
+
+    def grid_remove(self):
+        self.grid_remove_calls += 1
+
+
+class _LMUnloadHost(LMStudioMixin, GenerationCancelMixin):
+    def __init__(self):
+        self._closing = False
+        self._lm_studio_unload_lock = threading.Lock()
+        self._lm_studio_status_check_in_progress = False
+        self.engine_menu = _ValueStub(LOCAL_ENGINE)
+        self.image_engine_menu = _ValueStub(LOCAL_ENGINE)
+        self.generator_auto_unload_checkbox = _LayoutWidget()
+        self.image_auto_unload_checkbox = _LayoutWidget()
+        self.generator_clear_vram_button = _LayoutWidget()
+        self.image_clear_vram_button = _LayoutWidget()
+        self.generator_lm_studio_status_label = _LayoutWidget(text="")
+        self.image_lm_studio_status_label = _LayoutWidget(text="")
+        self.after_jobs = []
+
+    def after(self, delay, callback, *args):
+        self.after_jobs.append((delay, callback, args))
+
+    def flush_after(self):
+        jobs, self.after_jobs = self.after_jobs, []
+        for _delay, callback, args in jobs:
+            callback(*args)
+
+    def _schedule_generator_controls_sync(self):
+        pass
+
+
+class LmStudioUnloadCoordinationTests(unittest.TestCase):
+    def test_manual_unload_blocked_while_local_generation_active(self):
+        host = _LMUnloadHost()
+        token = object()
+        host._register_local_generation(token)
+        try:
+            with patch.object(
+                lm_studio_panel.threading, "Thread"
+            ) as thread_cls, patch.object(
+                lm_studio_panel, "unload_lm_studio_models"
+            ) as unload:
+                host._clear_lm_studio_vram()
+            thread_cls.assert_not_called()
+            unload.assert_not_called()
+            self.assertIn(
+                UNLOAD_BLOCKED_BY_GENERATION_STATUS,
+                host.generator_lm_studio_status_label.options["text"],
+            )
+            self.assertEqual(
+                host.generator_lm_studio_status_label.options["text_color"],
+                "orange",
+            )
+            self.assertEqual(
+                host.generator_clear_vram_button.options["state"], "normal"
+            )
+        finally:
+            host._unregister_local_generation(token)
+
+    def test_manual_unload_worker_rechecks_active_generation_race(self):
+        host = _LMUnloadHost()
+        token = object()
+        host._register_local_generation(token)
+        try:
+            with patch.object(
+                lm_studio_panel, "unload_lm_studio_models"
+            ) as unload:
+                host._clear_lm_studio_vram_worker()
+            unload.assert_not_called()
+            host.flush_after()
+            self.assertIn(
+                UNLOAD_BLOCKED_BY_GENERATION_STATUS,
+                host.image_lm_studio_status_label.options["text"],
+            )
+            self.assertEqual(
+                host.generator_clear_vram_button.options["state"], "normal"
+            )
+        finally:
+            host._unregister_local_generation(token)
+        coordinator = get_local_generation_coordinator(host)
+        self.assertIsNone(coordinator.claim_unload())
+        coordinator.finish_unload()
+
+    def test_manual_unload_worker_success_updates_status_and_controls(self):
+        host = _LMUnloadHost()
+        with patch.object(
+            lm_studio_panel, "unload_lm_studio_models"
+        ) as unload, patch.object(
+            lm_studio_panel, "get_lm_studio_loaded_models", return_value=[]
+        ):
+            host._clear_lm_studio_vram_worker()
+            unload.assert_called_once_with()
+            host.flush_after()
+        self.assertEqual(
+            host.generator_lm_studio_status_label.options["text"],
+            "LM Studio Status: Empty",
+        )
+        self.assertEqual(
+            host.generator_lm_studio_status_label.options["text_color"], "gray"
+        )
+        self.assertEqual(
+            host.image_clear_vram_button.options["state"], "normal"
+        )
+        coordinator = get_local_generation_coordinator(host)
+        self.assertIsNone(coordinator.claim_unload())
+        coordinator.finish_unload()
+
+    def test_manual_unload_worker_failure_shows_status_and_releases_claim(self):
+        host = _LMUnloadHost()
+        with patch.object(
+            lm_studio_panel,
+            "unload_lm_studio_models",
+            side_effect=requests.exceptions.ConnectionError("down"),
+        ), patch.object(
+            lm_studio_panel, "get_lm_studio_loaded_models"
+        ) as loaded, patch.object(
+            lm_studio_panel,
+            "get_lm_studio_base_url",
+            return_value="http://127.0.0.1:1234",
+        ):
+            host._clear_lm_studio_vram_worker()
+            loaded.assert_not_called()
+            host.flush_after()
+        self.assertIn(
+            "Unload failed: Offline",
+            host.generator_lm_studio_status_label.options["text"],
+        )
+        self.assertEqual(
+            host.generator_lm_studio_status_label.options["text_color"], "red"
+        )
+        coordinator = get_local_generation_coordinator(host)
+        self.assertIsNone(coordinator.claim_unload())
+        coordinator.finish_unload()
+
+    def test_manual_unload_worker_waits_when_another_unload_is_busy(self):
+        host = _LMUnloadHost()
+        coordinator = get_local_generation_coordinator(host)
+        self.assertIsNone(coordinator.claim_unload())
+        finished = threading.Event()
+        with patch.object(
+            lm_studio_panel, "unload_lm_studio_models"
+        ) as unload:
+            worker = threading.Thread(
+                target=lambda: (
+                    host._clear_lm_studio_vram_worker(),
+                    finished.set(),
+                ),
+                daemon=True,
+            )
+            worker.start()
+            try:
+                self.assertFalse(finished.wait(0.1))
+                unload.assert_not_called()
+            finally:
+                coordinator.finish_unload()
+                worker.join(1)
+            self.assertTrue(finished.is_set())
+        host.flush_after()
+        self.assertEqual(
+            host.generator_clear_vram_button.options["state"], "normal"
+        )
+        self.assertEqual(
+            host.image_clear_vram_button.options["state"], "normal"
+        )
+
+    def test_auto_unload_skipped_while_other_tab_generation_is_active(self):
+        host = _LMUnloadHost()
+        token = object()
+        host._register_local_generation(token)
+        try:
+            with patch.object(
+                lm_studio_panel, "unload_lm_studio_models"
+            ) as unload:
+                self.assertFalse(host._auto_unload_lm_studio_model())
+            unload.assert_not_called()
+            self.assertTrue(host.after_jobs)
+            self.assertEqual(
+                host.after_jobs[-1][1].__name__, "_refresh_lm_studio_status"
+            )
+        finally:
+            host._unregister_local_generation(token)
+        with patch.object(
+            lm_studio_panel, "unload_lm_studio_models"
+        ) as unload:
+            self.assertTrue(host._auto_unload_lm_studio_model())
+            unload.assert_called_once_with()
+        coordinator = get_local_generation_coordinator(host)
+        self.assertIsNone(coordinator.claim_unload())
+        coordinator.finish_unload()
+
+    def test_image_generation_blocks_generator_auto_unload_until_finished(self):
+        host = _LMUnloadHost()
+        image_event = host._begin_generation("image")
+        host._register_local_generation(image_event)
+        with patch.object(
+            lm_studio_panel, "unload_lm_studio_models"
+        ) as unload:
+            self.assertFalse(host._auto_unload_lm_studio_model())
+        unload.assert_not_called()
+        host._unregister_local_generation(image_event)
+        host._finish_generation("image", image_event)
+        with patch.object(
+            lm_studio_panel, "unload_lm_studio_models"
+        ) as unload:
+            self.assertTrue(host._auto_unload_lm_studio_model())
+            unload.assert_called_once_with()
+        coordinator = get_local_generation_coordinator(host)
+        self.assertIsNone(coordinator.claim_unload())
+        coordinator.finish_unload()
+
+    def test_auto_unload_skipped_when_manual_unload_in_progress(self):
+        host = _LMUnloadHost()
+        coordinator = get_local_generation_coordinator(host)
+        self.assertIsNone(coordinator.claim_unload())
+        try:
+            with patch.object(
+                lm_studio_panel, "unload_lm_studio_models"
+            ) as unload:
+                self.assertFalse(host._auto_unload_lm_studio_model())
+            unload.assert_not_called()
+        finally:
+            coordinator.finish_unload()
+
+    def test_auto_unload_failure_reports_error_and_releases_claim(self):
+        host = _LMUnloadHost()
+        with patch.object(
+            lm_studio_panel,
+            "unload_lm_studio_models",
+            side_effect=RuntimeError("boom"),
+        ):
+            self.assertFalse(host._auto_unload_lm_studio_model())
+        self.assertEqual(
+            host.after_jobs[-1][1].__name__, "_set_lm_studio_status"
+        )
+        self.assertIn("Unload failed: boom", host.after_jobs[-1][2][0])
+        self.assertEqual(host.after_jobs[-1][2][1], "red")
+        coordinator = get_local_generation_coordinator(host)
+        self.assertIsNone(coordinator.claim_unload())
+        coordinator.finish_unload()
+
+
+class _DropTargetRecorder:
+    def __init__(self):
+        self.unregister_calls = 0
+        self.register_calls = []
+
+    def drop_target_unregister(self):
+        self.unregister_calls += 1
+
+    def drop_target_register(self, kind):
+        self.register_calls.append(kind)
+
+
+class _ImageGenerationLockHost(_FakeImageCancelHost):
+    def __init__(self):
+        super().__init__()
+        self.image_context_text = _TextStub("context")
+        self.image_engine_menu = _ValueStub("Groq")
+        self.image_api_model_menu = _ValueStub("vision-model")
+        self.image_target_model_menu = _ValueStub("Model")
+        self.image_lora_menu = _ValueStub("None")
+        self.lora_profiles = []
+        self._selected_image_path = "image.png"
+        self._selected_image = None
+        self.auto_unload_var = _ValueStub(False)
+        self.force_single_line_var = _ValueStub(True)
+        self.vision_profile = {}
+        self.vision_temp_var = _ValueStub(0.1)
+
+
+class ImageSelectionLockTests(unittest.TestCase):
+    def test_lock_disables_button_and_drop_targets_and_unlocks(self):
+        host = _FakeImageCancelHost()
+        target = _DropTargetRecorder()
+        host._image_drop_targets = (target,)
+        host._set_image_selection_locked(True)
+        self.assertEqual(host.select_image_button.options["state"], "disabled")
+        self.assertEqual(target.unregister_calls, 1)
+        self.assertEqual(target.register_calls, [])
+        host._set_image_selection_locked(False)
+        self.assertEqual(host.select_image_button.options["state"], "normal")
+        self.assertEqual(target.register_calls, [DND_FILES])
+
+    def test_lock_tolerates_targets_without_drag_methods(self):
+        host = _FakeImageCancelHost()
+        host._image_drop_targets = (SimpleNamespace(),)
+        host._set_image_selection_locked(True)
+        host._set_image_selection_locked(False)
+        self.assertFalse(host._image_selection_locked)
+
+    def test_selection_and_drop_paths_are_blocked_while_locked(self):
+        host = _FakeImageCancelHost()
+        host._selected_image_path = "original.png"
+        host._selected_image = "original-image"
+        host._set_image_selection_locked(True)
+        with patch.object(
+            image_tab.filedialog, "askopenfilename"
+        ) as ask_filename:
+            host._select_image()
+        ask_filename.assert_not_called()
+        with patch.object(image_tab, "Image") as image_module:
+            host._load_image_path("new.png")
+        image_module.open.assert_not_called()
+        self.assertEqual(
+            host._handle_image_drop(SimpleNamespace(data="new.png")), "copy"
+        )
+        self.assertEqual(host._selected_image_path, "original.png")
+        self.assertEqual(host._selected_image, "original-image")
+
+    def test_active_generation_blocks_selection_even_before_lock_flag(self):
+        host = _FakeImageCancelHost()
+        cancel_event = host._begin_generation("image")
+        try:
+            self.assertTrue(host._image_generation_active())
+            host._load_image_path("new.png")
+            self.assertFalse(hasattr(host, "_selected_image_path"))
+            self.assertEqual(
+                host._handle_image_drop(SimpleNamespace(data="new.png")),
+                "copy",
+            )
+        finally:
+            host._finish_generation("image", cancel_event)
+
+    def test_generate_prompt_locks_selection_until_cancelled(self):
+        host = _ImageGenerationLockHost()
+        target = _DropTargetRecorder()
+        host._image_drop_targets = (target,)
+        created = {}
+
+        class DummyThread:
+            def __init__(self, target=None, args=(), daemon=None, **_kwargs):
+                self.target = target
+                self.args = args
+                self.daemon = daemon
+                self.started = False
+
+            def start(self):
+                self.started = True
+
+        def make_thread(*args, **kwargs):
+            thread = DummyThread(*args, **kwargs)
+            created["thread"] = thread
+            return thread
+
+        with patch.object(
+            image_tab, "load_config", return_value={"groq_api_key": "key"}
+        ), patch.object(
+            image_tab,
+            "assemble_image_request",
+            return_value={"system": "s", "user": "u"},
+        ), patch.object(image_tab.threading, "Thread", side_effect=make_thread):
+            host._generate_image_prompt()
+
+        self.assertIsNotNone(host._generation_cancel_event("image"))
+        self.assertTrue(host._image_selection_locked)
+        self.assertEqual(host.select_image_button.options["state"], "disabled")
+        self.assertEqual(target.unregister_calls, 1)
+        self.assertEqual(host.generate_image_prompt_button.options["text"], "Stop")
+        self.assertTrue(created["thread"].started)
+
+        self.assertTrue(host._cancel_image_generation())
+        self.assertFalse(host._image_selection_locked)
+        self.assertEqual(host.select_image_button.options["state"], "normal")
+        self.assertEqual(target.register_calls, [DND_FILES])
+        self.assertIsNone(host._generation_cancel_event("image"))
+        self.assertEqual(
+            host.generate_image_prompt_button.options["text"],
+            "Generate Prompt from Image",
+        )
+
+    def test_success_restores_selection_and_history_matches_image_path(self):
+        host = _FakeImageCancelHost()
+        target = _DropTargetRecorder()
+        host._image_drop_targets = (target,)
+        host._set_image_selection_locked(True)
+        cancel_event = host._begin_generation("image")
+        with patch.object(image_tab, "insert_generation") as insert:
+            host._on_image_generation_success(
+                "A prompt",
+                "Gemini",
+                None,
+                0,
+                0.5,
+                "context",
+                {"temperature": 0.1},
+                "primary-model",
+                "original.png",
+                False,
+                "gemini-fallback",
+                cancel_event,
+            )
+        self.assertEqual(
+            insert.call_args.args, ("context", "A prompt", {"temperature": 0.1})
+        )
+        self.assertEqual(
+            insert.call_args.kwargs,
+            {
+                "source_tab": "image_to_prompt",
+                "engine": "Gemini",
+                "model": "gemini-fallback",
+                "image_path": "original.png",
+            },
+        )
+        self.assertFalse(host._image_selection_locked)
+        self.assertEqual(host.select_image_button.options["state"], "normal")
+        self.assertEqual(target.register_calls, [DND_FILES])
+        self.assertIsNone(host._generation_cancel_event("image"))
+        self.assertEqual(host.image_output_text.text, "A prompt")
+        self.assertEqual(
+            host.image_status_label.options["text"],
+            "Ready (used fallback model: gemini-fallback)",
+        )
+
+    def test_error_restores_selection_and_stale_error_keeps_new_lock(self):
+        host = _FakeImageCancelHost()
+        target = _DropTargetRecorder()
+        host._image_drop_targets = (target,)
+        old_event = host._begin_generation("image")
+        host._set_image_selection_locked(True)
+        self.assertTrue(
+            host.handle_generation_error(
+                "failed", "image", 0.2, "Gemini", old_event
+            )
+        )
+        self.assertFalse(host._image_selection_locked)
+        self.assertEqual(host.select_image_button.options["state"], "normal")
+        self.assertEqual(target.register_calls, [DND_FILES])
+        self.assertIsNone(host._generation_cancel_event("image"))
+
+        new_event = host._begin_generation("image")
+        host._set_image_selection_locked(True)
+        self.assertFalse(
+            host.handle_generation_error(
+                "stale", "image", 0.2, "Gemini", old_event
+            )
+        )
+        self.assertTrue(host._image_selection_locked)
+        self.assertEqual(host.select_image_button.options["state"], "disabled")
+        self.assertIs(host._generation_cancel_event("image"), new_event)
+        self.assertEqual(host.errors, ["failed"])
+
+    def test_late_error_and_retry_callbacks_ignored_after_cancel(self):
+        host = _FakeImageCancelHost()
+        cancel_event = host._begin_generation("image")
+        host._set_image_selection_locked(True)
+        host._cancel_image_generation()
+        host._on_image_generation_error(
+            "Gemini", "late failure", 0.1, cancel_event
+        )
+        host.set_retry_status("late retry", "image", cancel_event)
+        host.handle_generation_error(
+            "late error", "image", 0.1, "Gemini", cancel_event
+        )
+        self.assertEqual(host.errors, [])
+        self.assertEqual(
+            host.image_status_label.options["text"], "Generation cancelled."
+        )
+        self.assertEqual(host.image_output_text.text, "")
+        self.assertEqual(host.select_image_button.options["state"], "normal")
+
+
+class SelectionPersistenceFailureTests(unittest.TestCase):
+    def test_persist_selection_state_failure_preserves_config(self):
+        host = SimpleNamespace(
+            engine_menu=_MenuRecorder(),
+            api_model_menu=_MenuRecorder(),
+            image_engine_menu=_MenuRecorder(),
+            image_api_model_menu=_MenuRecorder(),
+            generator_selected_models={"Gemini": "gemini-3.5-flash"},
+            vision_selected_models={"Gemini": "gemini-3.5-flash-lite"},
+            config_data={"gemini_api_key": "keep", "custom": "value"},
+        )
+        host._selection_state_payload = lambda: (
+            ModelSelectorMixin._selection_state_payload(host)
+        )
+        host.engine_menu.set("Gemini")
+        host.api_model_menu.set("gemini-3.5-flash")
+        host.image_engine_menu.set("Gemini")
+        host.image_api_model_menu.set("gemini-3.5-flash-lite")
+        with patch(
+            "promptwriter.ui.model_selector.save_config",
+            side_effect=OSError("disk full"),
+        ):
+            result = ModelSelectorMixin._persist_selection_state(host)
+        self.assertFalse(result)
+        self.assertEqual(
+            host.config_data, {"gemini_api_key": "keep", "custom": "value"}
+        )
+
+    def test_save_ui_state_updates_config_and_reports_failure(self):
+        class Host:
+            config_data = {"custom": "keep"}
+
+            def _selection_state_payload(self):
+                return {"engine": "Gemini", "generator_model": "m"}
+
+            def _collect_ui_state(self):
+                return {"generator": {"engine": "Gemini"}}
+
+        host = Host()
+        saved = {}
+        with patch.object(
+            app_module,
+            "save_config",
+            side_effect=lambda data: saved.update(data),
+        ):
+            self.assertTrue(app_module.PromptGeneratorApp.save_ui_state(host))
+        self.assertEqual(saved["custom"], "keep")
+        self.assertEqual(saved["ui_state"], {"generator": {"engine": "Gemini"}})
+        self.assertEqual(host.config_data, saved)
+
+        failed_host = Host()
+        with patch.object(
+            app_module, "save_config", side_effect=OSError("disk full")
+        ), patch.object(app_module.messagebox, "showerror") as showerror:
+            self.assertFalse(
+                app_module.PromptGeneratorApp.save_ui_state(failed_host)
+            )
+        showerror.assert_called_once()
+        self.assertEqual(failed_host.config_data, {"custom": "keep"})
+
+
+class ClosingCancellationTests(unittest.TestCase):
+    def test_on_closing_signals_both_generations_and_runs_cleanup(self):
+        class Host(GenerationCancelMixin):
+            def __init__(self):
+                self._closing = False
+                self._generator_cancel_event = self._begin_generation(
+                    "generator"
+                )
+                self._image_cancel_event = self._begin_generation("image")
+                self.events = []
+
+            def _stop_vram_polling(self):
+                self.events.append("stop")
+
+            def _save_rough_idea(self):
+                self.events.append("rough")
+
+            def save_ui_state(self):
+                self.events.append("save")
+
+            def destroy(self):
+                self.events.append("destroy")
+
+        host = Host()
+        generator_event = host._generator_cancel_event
+        image_event = host._image_cancel_event
+        app_module.PromptGeneratorApp.on_closing(host)
+        self.assertTrue(host._closing)
+        self.assertTrue(generator_event.is_set())
+        self.assertTrue(image_event.is_set())
+        self.assertEqual(
+            host.events, ["stop", "rough", "save", "destroy"]
+        )
+
+    def test_cancel_generation_is_idempotent_without_active_generation(self):
+        host = _FakeGeneratorCancelHost()
+        self.assertFalse(host._cancel_generation("generator"))
+        event = host._begin_generation("generator")
+        self.assertTrue(host._cancel_generation("generator"))
+        self.assertTrue(event.is_set())
+        self.assertFalse(host._cancel_generation("generator"))
+
+
+class GeminiConnectionReliabilityTests(unittest.TestCase):
+    def test_connection_error_retries_with_backoff_then_succeeds(self):
+        sleeps, statuses = [], []
+        with patch.object(
+            llm_client.requests,
+            "post",
+            side_effect=[
+                requests.exceptions.ConnectionError("down"),
+                gemini_ok_response("ok"),
+            ],
+        ) as post:
+            result = llm_client.request_generated_prompt(
+                "Gemini",
+                "key",
+                "gemini-2.5-flash",
+                "USER",
+                status_callback=statuses.append,
+                sleep_fn=sleeps.append,
+                jitter_fn=lambda low, high: 0.5,
+                return_model=True,
+            )
+        self.assertEqual(result, ("ok", None, 0, "gemini-2.5-flash"))
+        self.assertEqual(post.call_count, 2)
+        self.assertEqual([round(delay, 1) for delay in sleeps], [2.5])
+        self.assertEqual(
+            statuses, ["Gemini connection error, retrying (1/3)..."]
+        )
+
+    def test_connection_errors_exhaust_retries_then_fail_over(self):
+        responses = [
+            requests.exceptions.ConnectionError("down")
+        ] * 4 + [gemini_ok_response("fallback prompt")]
+        sleeps, statuses = [], []
+        with patch.object(
+            llm_client.requests, "post", side_effect=responses
+        ) as post:
+            result = llm_client.request_generated_prompt(
+                "Gemini",
+                "key",
+                "gemini-2.5-pro",
+                "USER",
+                fallback_models=["gemini-2.5-flash"],
+                status_callback=statuses.append,
+                sleep_fn=sleeps.append,
+                jitter_fn=lambda low, high: 0.0,
+                return_model=True,
+            )
+        self.assertEqual(result[0], "fallback prompt")
+        self.assertEqual(result[3], "gemini-2.5-flash")
+        self.assertEqual(post.call_count, 5)
+        self.assertEqual(sleeps, [2.0, 4.0, 8.0])
+        self.assertEqual(
+            statuses,
+            [
+                "Gemini connection error, retrying (1/3)...",
+                "Gemini connection error, retrying (2/3)...",
+                "Gemini connection error, retrying (3/3)...",
+                "Switching to fallback model gemini-2.5-flash...",
+            ],
+        )
+
+    def test_invalid_json_error_body_is_parsed_and_retried(self):
+        response = _InvalidJsonResponse(status_code=502)
+        with patch.object(
+            llm_client.requests, "post", return_value=response
+        ) as post:
+            with self.assertRaises(llm_client.GeminiAPIError) as ctx:
+                llm_client.request_generated_prompt(
+                    "Gemini",
+                    "key",
+                    "gemini-2.5-pro",
+                    "USER",
+                    sleep_fn=lambda _delay: None,
+                    jitter_fn=lambda low, high: 0.0,
+                )
+        self.assertEqual(ctx.exception.status_code, 502)
+        self.assertIn("Gemini API error 502", str(ctx.exception))
+        self.assertIn("HTTP 502", str(ctx.exception))
+        self.assertEqual(post.call_count, 4)
 
 
 if __name__ == "__main__":

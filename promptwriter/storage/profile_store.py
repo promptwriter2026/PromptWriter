@@ -1,7 +1,7 @@
-import json
+import math
 
 from promptwriter.config import LOCAL_ENGINE, MODEL_PROFILES_PATH
-from promptwriter.storage.app_files import read_json, write_json
+from promptwriter.storage.app_files import read_json_safe, write_json
 
 PROFILE_MODES = ("text", "vision")
 LOCAL_ONLY_FIELDS = ("min_p", "repeat_penalty", "context_length")
@@ -45,6 +45,8 @@ def _number(value, minimum=None, maximum=None):
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     number = float(value)
+    if not math.isfinite(number):
+        return None
     if minimum is not None and number < minimum:
         return None
     if maximum is not None and number > maximum:
@@ -102,12 +104,7 @@ def _validate_key(engine, model_id, mode):
 
 
 def load_profiles():
-    try:
-        profiles = read_json(MODEL_PROFILES_PATH, {})
-    except FileNotFoundError:
-        return {}
-    except (OSError, ValueError, json.JSONDecodeError):
-        return {}
+    profiles = read_json_safe(MODEL_PROFILES_PATH, {})
     return profiles if isinstance(profiles, dict) else {}
 
 

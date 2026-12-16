@@ -1,5 +1,4 @@
 import threading
-import tkinter
 from urllib.parse import urlparse
 
 import requests
@@ -10,14 +9,28 @@ from promptwriter.services.lm_studio_api import (
     unload_lm_studio_models,
 )
 from promptwriter.storage.config_store import get_lm_studio_base_url
+from promptwriter.ui.generation_cancel import (
+    get_local_generation_coordinator,
+    schedule_ui_callback,
+)
+
+
+UNLOAD_BLOCKED_BY_GENERATION_STATUS = (
+    "Cannot unload while a Local generation is running."
+)
 
 
 def lm_studio_endpoint():
     base_url = get_lm_studio_base_url()
-    parsed = urlparse(base_url)
-    if parsed.port:
-        return f"{parsed.hostname}:{parsed.port}"
-    return parsed.hostname or base_url
+    try:
+        parsed = urlparse(base_url)
+        hostname = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        return base_url
+    if port:
+        return f"{hostname}:{port}"
+    return hostname or base_url
 
 
 def describe_lm_studio_error(error):
@@ -65,12 +78,19 @@ class LMStudioMixin:
             self._schedule_generator_controls_sync()
 
     def _schedule_ui(self, delay, callback, *args):
-        if getattr(self, "_closing", False):
-            return
-        try:
-            self.after(delay, callback, *args)
-        except (RuntimeError, tkinter.TclError):
-            pass
+        return schedule_ui_callback(self, delay, callback, *args)
+
+    def _has_active_local_generation(self, exclude_token=None):
+        return get_local_generation_coordinator(self).has_active(
+            exclude_token=exclude_token
+        )
+
+    def _lm_studio_unload_lock_handle(self):
+        lock = getattr(self, "_lm_studio_unload_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._lm_studio_unload_lock = lock
+        return lock
 
     def _has_local_engine_selected(self):
         return (
@@ -84,7 +104,8 @@ class LMStudioMixin:
         if self._lm_studio_status_check_in_progress:
             return
         self._lm_studio_status_check_in_progress = True
-        self.after(200, self._start_lm_studio_status_worker)
+        if not self._schedule_ui(200, self._start_lm_studio_status_worker):
+            self._lm_studio_status_check_in_progress = False
 
     def _start_lm_studio_status_worker(self):
         if not self._has_local_engine_selected():
@@ -96,16 +117,19 @@ class LMStudioMixin:
 
     def _lm_studio_status_worker(self):
         try:
-            loaded_models = get_lm_studio_loaded_models()
-            model_names = list(dict.fromkeys(name for name, _ in loaded_models))
-            status = ", ".join(model_names) if model_names else "Empty"
-            color = "gray"
-        except (requests.exceptions.RequestException, ValueError) as error:
-            status = describe_lm_studio_error(error)
-            color = "red"
-        self._schedule_ui(
-            0, self._finish_lm_studio_status_refresh, status, color
-        )
+            try:
+                loaded_models = get_lm_studio_loaded_models()
+                model_names = list(dict.fromkeys(name for name, _ in loaded_models))
+                status = ", ".join(model_names) if model_names else "Empty"
+                color = "gray"
+            except Exception as error:
+                status = describe_lm_studio_error(error)
+                color = "red"
+            self._schedule_ui(
+                0, self._finish_lm_studio_status_refresh, status, color
+            )
+        finally:
+            self._lm_studio_status_check_in_progress = False
 
     def _finish_lm_studio_status_refresh(self, status, color):
         status_text = format_lm_studio_status(status)
@@ -120,9 +144,14 @@ class LMStudioMixin:
         if self._has_local_engine_selected() and not getattr(
             self, "_closing", False
         ):
-            self.after(4000, self._refresh_lm_studio_status)
+            self._schedule_ui(4000, self._refresh_lm_studio_status)
 
     def _clear_lm_studio_vram(self):
+        if self._has_active_local_generation():
+            self._set_lm_studio_status(
+                UNLOAD_BLOCKED_BY_GENERATION_STATUS, "orange"
+            )
+            return
         self.generator_clear_vram_button.configure(state="disabled")
         self.image_clear_vram_button.configure(state="disabled")
         self._set_lm_studio_status("Unloading...", "gray")
@@ -132,20 +161,41 @@ class LMStudioMixin:
         ).start()
 
     def _clear_lm_studio_vram_worker(self):
+        coordinator = get_local_generation_coordinator(self)
+        claim = coordinator.claim_unload()
+        if claim == "active":
+            self._schedule_ui(
+                0,
+                self._finish_lm_studio_unload,
+                UNLOAD_BLOCKED_BY_GENERATION_STATUS,
+                "orange",
+            )
+            return
+        if claim == "busy":
+            coordinator.wait_for_unload()
+            self._schedule_ui(0, self._restore_lm_studio_controls)
+            self._schedule_ui(0, self._refresh_lm_studio_status)
+            return
         try:
-            with self._lm_studio_unload_lock:
-                unload_lm_studio_models()
-            loaded_models = get_lm_studio_loaded_models()
-            model_names = list(dict.fromkeys(name for name, _ in loaded_models))
-            status = ", ".join(model_names) if model_names else "Empty"
-            color = "gray"
-        except (requests.exceptions.RequestException, ValueError) as error:
-            status = f"Unload failed: {describe_lm_studio_error(error)}"
-            color = "red"
+            try:
+                with self._lm_studio_unload_lock_handle():
+                    unload_lm_studio_models()
+                loaded_models = get_lm_studio_loaded_models()
+                model_names = list(dict.fromkeys(name for name, _ in loaded_models))
+                status = ", ".join(model_names) if model_names else "Empty"
+                color = "gray"
+            except Exception as error:
+                status = f"Unload failed: {describe_lm_studio_error(error)}"
+                color = "red"
+        finally:
+            coordinator.finish_unload()
         self._schedule_ui(0, self._finish_lm_studio_unload, status, color)
 
     def _finish_lm_studio_unload(self, status, color):
         self._set_lm_studio_status(status, color)
+        self._restore_lm_studio_controls()
+
+    def _restore_lm_studio_controls(self):
         self._update_lm_studio_controls(
             self.engine_menu.get(),
             self.generator_auto_unload_checkbox,
@@ -170,14 +220,24 @@ class LMStudioMixin:
         self._schedule_generator_controls_sync()
 
     def _auto_unload_lm_studio_model(self):
-        try:
-            with self._lm_studio_unload_lock:
-                unload_lm_studio_models()
+        coordinator = get_local_generation_coordinator(self)
+        claim = coordinator.claim_unload()
+        if claim is not None:
             self._schedule_ui(0, self._refresh_lm_studio_status)
-        except (requests.exceptions.RequestException, ValueError) as error:
-            self._schedule_ui(
-                0,
-                self._set_lm_studio_status,
-                f"Unload failed: {describe_lm_studio_error(error)}",
-                "red",
-            )
+            return False
+        try:
+            try:
+                with self._lm_studio_unload_lock_handle():
+                    unload_lm_studio_models()
+            except Exception as error:
+                self._schedule_ui(
+                    0,
+                    self._set_lm_studio_status,
+                    f"Unload failed: {describe_lm_studio_error(error)}",
+                    "red",
+                )
+                return False
+        finally:
+            coordinator.finish_unload()
+        self._schedule_ui(0, self._refresh_lm_studio_status)
+        return True

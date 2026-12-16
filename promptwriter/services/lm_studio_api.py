@@ -7,6 +7,13 @@ def _base_url(base_url=None):
     return (base_url or get_lm_studio_base_url()).rstrip("/")
 
 
+def _raise_if_cancelled(cancel_event):
+    if cancel_event is not None and cancel_event.is_set():
+        from promptwriter.services.llm_client import GenerationCancelled
+
+        raise GenerationCancelled("Generation cancelled.")
+
+
 def get_lm_studio_loaded_models(base_url=None, timeout=5):
     response = requests.get(
         f"{_base_url(base_url)}/api/v1/models", timeout=timeout
@@ -36,8 +43,9 @@ def get_lm_studio_loaded_models(base_url=None, timeout=5):
     return loaded_models
 
 
-def _unload_model_instances(instances, base_url=None):
+def _unload_model_instances(instances, base_url=None, cancel_event=None):
     for instance in instances:
+        _raise_if_cancelled(cancel_event)
         instance_id = instance.get("id") if isinstance(instance, dict) else None
         if not isinstance(instance_id, str) or not instance_id:
             raise ValueError("LM Studio returned an invalid loaded model instance.")
@@ -47,9 +55,12 @@ def _unload_model_instances(instances, base_url=None):
             timeout=30,
         )
         response.raise_for_status()
+        _raise_if_cancelled(cancel_event)
 
 
-def ensure_model_loaded(model_key, context_length=None, base_url=None):
+def ensure_model_loaded(
+    model_key, context_length=None, base_url=None, cancel_event=None
+):
     """Free other loaded models, then prepare the target model.
 
     Other models' instances are always unloaded. The target is loaded or
@@ -61,6 +72,7 @@ def ensure_model_loaded(model_key, context_length=None, base_url=None):
     if not isinstance(model_key, str) or not model_key.strip():
         raise ValueError("A model key is required to check an LM Studio model.")
     model_key = model_key.strip()
+    _raise_if_cancelled(cancel_event)
 
     response = requests.get(f"{_base_url(base_url)}/api/v1/models", timeout=5)
     response.raise_for_status()
@@ -92,12 +104,20 @@ def ensure_model_loaded(model_key, context_length=None, base_url=None):
         if not isinstance(other_instances, list):
             raise ValueError("LM Studio returned invalid loaded model instances.")
         if other_instances:
-            _unload_model_instances(other_instances, base_url=base_url)
+            _unload_model_instances(
+                other_instances, base_url=base_url, cancel_event=cancel_event
+            )
 
+    _raise_if_cancelled(cancel_event)
     if not instances:
         if context_length is None:
             return False
-        load_model(load_key, context_length=context_length, base_url=base_url)
+        load_model(
+            load_key,
+            context_length=context_length,
+            base_url=base_url,
+            cancel_event=cancel_event,
+        )
         return True
 
     if context_length is None:
@@ -112,18 +132,25 @@ def ensure_model_loaded(model_key, context_length=None, base_url=None):
         if active_context_length == requested_context_length:
             return False
 
-    _unload_model_instances(instances, base_url=base_url)
+    _raise_if_cancelled(cancel_event)
+    _unload_model_instances(
+        instances, base_url=base_url, cancel_event=cancel_event
+    )
     load_model(
         load_key,
         context_length=requested_context_length,
         base_url=base_url,
+        cancel_event=cancel_event,
     )
     return True
 
 
-def load_model(model_key, context_length=None, base_url=None, timeout=120):
+def load_model(
+    model_key, context_length=None, base_url=None, timeout=120, cancel_event=None
+):
     if not isinstance(model_key, str) or not model_key.strip():
         raise ValueError("A model key is required to load an LM Studio model.")
+    _raise_if_cancelled(cancel_event)
 
     payload = {"model": model_key.strip()}
     if context_length is not None:
@@ -135,6 +162,7 @@ def load_model(model_key, context_length=None, base_url=None, timeout=120):
         timeout=timeout,
     )
     response.raise_for_status()
+    _raise_if_cancelled(cancel_event)
     if not response.content:
         return {}
     response_data = response.json()
@@ -143,13 +171,16 @@ def load_model(model_key, context_length=None, base_url=None, timeout=120):
     return response_data
 
 
-def unload_lm_studio_models(base_url=None):
+def unload_lm_studio_models(base_url=None, cancel_event=None):
+    _raise_if_cancelled(cancel_event)
     loaded_models = get_lm_studio_loaded_models(base_url=base_url)
     for _, instance_id in loaded_models:
+        _raise_if_cancelled(cancel_event)
         response = requests.post(
             f"{_base_url(base_url)}/api/v1/models/unload",
             json={"instance_id": instance_id},
             timeout=30,
         )
         response.raise_for_status()
+    _raise_if_cancelled(cancel_event)
     return loaded_models

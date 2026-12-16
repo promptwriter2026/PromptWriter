@@ -42,12 +42,18 @@ class GeminiAPIError(requests.exceptions.RequestException):
     """Gemini HTTP/API failure with the parsed detail and a failover hint."""
 
     def __init__(
-        self, message, status_code=None, api_status=None, allow_failover=True
+        self,
+        message,
+        status_code=None,
+        api_status=None,
+        allow_failover=True,
+        retry_label=None,
     ):
         super().__init__(message)
         self.status_code = status_code
         self.api_status = api_status
         self.allow_failover = allow_failover
+        self.retry_label = retry_label
 
 
 class GenerationCancelled(Exception):
@@ -254,13 +260,26 @@ def _parse_gemini_response(response):
         raise ValueError("Gemini returned an invalid response.")
     candidates = response_data.get("candidates")
     if not isinstance(candidates, list) or not candidates:
+        prompt_feedback = response_data.get("promptFeedback")
+        block_reason = (
+            prompt_feedback.get("blockReason")
+            if isinstance(prompt_feedback, dict)
+            else None
+        )
+        if isinstance(block_reason, str) and block_reason.strip():
+            raise ValueError(
+                f"Gemini blocked the request: {block_reason.strip()}."
+            )
         raise ValueError("Gemini returned no generated candidates.")
-    content = candidates[0].get("content", {})
+    candidate = candidates[0]
+    content = candidate.get("content", {}) if isinstance(candidate, dict) else {}
     parts = content.get("parts", []) if isinstance(content, dict) else []
     generated_text = "\n".join(
         part["text"]
         for part in parts
-        if isinstance(part, dict) and isinstance(part.get("text"), str)
+        if isinstance(part, dict)
+        and part.get("thought") is not True
+        and isinstance(part.get("text"), str)
     ).strip()
     if not generated_text:
         raise ValueError("Gemini returned an empty response.")
@@ -282,7 +301,8 @@ def _wait_before_retry(
     _raise_if_cancelled(cancel_event)
     if status_callback:
         if api_error.status_code is None:
-            message = f"Gemini connection error, retrying ({attempt}/{total})..."
+            reason = api_error.retry_label or "connection error"
+            message = f"Gemini {reason}, retrying ({attempt}/{total})..."
         else:
             message = _gemini_retry_message(api_error.status_code, attempt, total)
         status_callback(message)
@@ -326,17 +346,35 @@ def _request_gemini_attempt(
         else:
             _raise_if_cancelled(cancel_event)
             if 200 <= response.status_code < 300:
-                parsed = _parse_gemini_response(response)
-                _raise_if_cancelled(cancel_event)
-                return parsed
-            status_code, message, api_status = _gemini_error_details(response)
-            kind = _gemini_error_kind(status_code)
-            api_error = GeminiAPIError(
-                _format_gemini_error(status_code, message, api_status),
-                status_code=status_code,
-                api_status=api_status,
-                allow_failover=kind != "fatal",
-            )
+                try:
+                    parsed = _parse_gemini_response(response)
+                except (ValueError, requests.exceptions.RequestException) as error:
+                    _raise_if_cancelled(cancel_event)
+                    detail = str(error).strip() or "invalid response"
+                    message = (
+                        detail
+                        if detail.lower().startswith("gemini ")
+                        else f"Gemini returned an invalid response: {detail}"
+                    )
+                    kind = "transient"
+                    api_error = GeminiAPIError(
+                        message,
+                        status_code=None,
+                        allow_failover=True,
+                        retry_label="invalid response",
+                    )
+                else:
+                    _raise_if_cancelled(cancel_event)
+                    return parsed
+            else:
+                status_code, message, api_status = _gemini_error_details(response)
+                kind = _gemini_error_kind(status_code)
+                api_error = GeminiAPIError(
+                    _format_gemini_error(status_code, message, api_status),
+                    status_code=status_code,
+                    api_status=api_status,
+                    allow_failover=kind != "fatal",
+                )
 
         if kind == "transient" and transient_retries < GEMINI_5XX_MAX_RETRIES:
             transient_retries += 1

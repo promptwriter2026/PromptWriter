@@ -208,6 +208,8 @@ class ImagePromptTabMixin(GenerationCancelMixin):
                 drop_target,
                 "Drop an image here or use Select Image.",
             )
+        self._image_drop_targets = (image_frame, self.image_preview_label)
+        self._image_selection_locked = False
         image_frame.bind("<Configure>", self._update_image_preview)
 
         context_frame = ctk.CTkFrame(tab, fg_color="transparent")
@@ -372,7 +374,36 @@ class ImagePromptTabMixin(GenerationCancelMixin):
         self.vision_temp_label.configure(text=f"Temp: {temperature:.2f}")
         self._update_profile_summary("vision")
 
+    def _image_generation_active(self):
+        return (
+            getattr(self, "_image_selection_locked", False)
+            or self._generation_cancel_event("image") is not None
+        )
+
+    def _set_image_selection_locked(self, locked):
+        locked = bool(locked)
+        self._image_selection_locked = locked
+        state = "disabled" if locked else "normal"
+        try:
+            self.select_image_button.configure(state=state)
+        except tkinter.TclError:
+            pass
+        for target in getattr(self, "_image_drop_targets", ()):
+            try:
+                if locked:
+                    unregister = getattr(target, "drop_target_unregister", None)
+                    if callable(unregister):
+                        unregister()
+                else:
+                    register = getattr(target, "drop_target_register", None)
+                    if callable(register):
+                        register(DND_FILES)
+            except (AttributeError, tkinter.TclError):
+                pass
+
     def _select_image(self):
+        if self._image_generation_active():
+            return
         image_path = filedialog.askopenfilename(
             title="Select an image",
             filetypes=[
@@ -385,6 +416,8 @@ class ImagePromptTabMixin(GenerationCancelMixin):
         self._load_image_path(image_path)
 
     def _handle_image_drop(self, event):
+        if self._image_generation_active():
+            return "copy"
         try:
             try:
                 dropped_paths = self.tk.splitlist(event.data)
@@ -424,6 +457,8 @@ class ImagePromptTabMixin(GenerationCancelMixin):
         return "copy"
 
     def _load_image_path(self, image_path):
+        if self._image_generation_active():
+            return
         try:
             with Image.open(image_path) as image:
                 self._selected_image = ImageOps.exif_transpose(image).convert("RGB")
@@ -631,6 +666,9 @@ class ImagePromptTabMixin(GenerationCancelMixin):
         self.image_output_text.delete("1.0", "end")
         self.image_output_text.configure(state="disabled")
         cancel_event = self._begin_generation("image")
+        if engine == LOCAL_ENGINE:
+            self._register_local_generation(cancel_event)
+        self._set_image_selection_locked(True)
         self.generate_image_prompt_button.configure(text="Stop", state="normal")
         self.image_status_label.configure(
             text=(
@@ -673,7 +711,7 @@ class ImagePromptTabMixin(GenerationCancelMixin):
         self.generate_image_prompt_button.configure(
             text="Generate Prompt from Image", state="normal"
         )
-        self.select_image_button.configure(state="normal")
+        self._set_image_selection_locked(False)
         self.image_status_label.configure(
             text="Generation cancelled.", text_color="gray"
         )
@@ -702,7 +740,7 @@ class ImagePromptTabMixin(GenerationCancelMixin):
         fallback_models=None,
         cancel_event=None,
     ):
-        status_callback = lambda message: self.after(
+        status_callback = lambda message: self._schedule_ui(
             0, self.set_retry_status, message, "image", cancel_event
         )
         start_time = None
@@ -713,9 +751,12 @@ class ImagePromptTabMixin(GenerationCancelMixin):
                 self._free_external_vram_in_worker("image")
                 raise_if_generation_cancelled(cancel_event)
             if engine == LOCAL_ENGINE:
+                raise_if_generation_cancelled(cancel_event)
+                self._wait_for_lm_studio_unload(cancel_event)
                 ensure_model_loaded(
                     api_model,
                     context_length=generation_settings.get("context_length"),
+                    cancel_event=cancel_event,
                 )
                 raise_if_generation_cancelled(cancel_event)
             image_base64 = optimize_image_for_api(image_path)
@@ -743,7 +784,10 @@ class ImagePromptTabMixin(GenerationCancelMixin):
             )
             raise_if_generation_cancelled(cancel_event)
             elapsed = time.time() - start_time
+            if engine == LOCAL_ENGINE:
+                self._unregister_local_generation(cancel_event)
             if engine == LOCAL_ENGINE and auto_unload:
+                raise_if_generation_cancelled(cancel_event)
                 self._auto_unload_lm_studio_model()
                 raise_if_generation_cancelled(cancel_event)
             generated_prompt = enforce_lora_trigger_prefix(
@@ -753,12 +797,14 @@ class ImagePromptTabMixin(GenerationCancelMixin):
                 raise ValueError("The generation result was not prompt text.")
             raise_if_generation_cancelled(cancel_event)
         except GenerationCancelled:
-            self.after(0, self._on_image_generation_cancelled, cancel_event)
+            self._schedule_ui(
+                0, self._on_image_generation_cancelled, cancel_event
+            )
             return
         except requests.exceptions.RequestException as error:
             if start_time is not None:
                 elapsed = time.time() - start_time
-            self.after(
+            self._schedule_ui(
                 0,
                 self.handle_generation_error,
                 f"{engine} image prompt generation failed: {error}",
@@ -771,7 +817,7 @@ class ImagePromptTabMixin(GenerationCancelMixin):
         except Exception as error:
             if start_time is not None:
                 elapsed = time.time() - start_time
-            self.after(
+            self._schedule_ui(
                 0,
                 self.handle_generation_error,
                 f"{engine} image prompt generation failed: {error}",
@@ -781,7 +827,10 @@ class ImagePromptTabMixin(GenerationCancelMixin):
                 cancel_event,
             )
             return
-        self.after(
+        finally:
+            if engine == LOCAL_ENGINE:
+                self._unregister_local_generation(cancel_event)
+        self._schedule_ui(
             0,
             self._on_image_generation_success,
             generated_prompt,
@@ -856,6 +905,7 @@ class ImagePromptTabMixin(GenerationCancelMixin):
         except (OSError, ValueError, sqlite3.Error) as error:
             history_error = f"Generated, but could not save history: {error}"
         self._finish_generation("image", cancel_event)
+        self._set_image_selection_locked(False)
         self.image_output_text.configure(state="normal")
         self.image_output_text.delete("1.0", "end")
         self.image_output_text.insert("1.0", generated_prompt)

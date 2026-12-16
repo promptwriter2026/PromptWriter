@@ -7,11 +7,11 @@ from promptwriter.config import (
     DEFAULT_FORGE_BASE_URL,
     DEFAULT_LM_STUDIO_BASE_URL,
 )
-from promptwriter.storage.app_files import read_json, write_json
+from promptwriter.storage.app_files import read_json_safe, write_json
 
 
 def load_config():
-    return read_json(CONFIG_PATH, DEFAULT_CONFIG)
+    return read_json_safe(CONFIG_PATH, DEFAULT_CONFIG)
 
 
 def save_config(config_data):
