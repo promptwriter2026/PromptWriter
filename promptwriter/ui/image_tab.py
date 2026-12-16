@@ -18,7 +18,10 @@ from promptwriter.config import (
     VISION_SYSTEM_PROMPTS_DIR,
 )
 from promptwriter.services.image_tools import optimize_image_for_api
-from promptwriter.services.llm_client import request_generated_prompt
+from promptwriter.services.llm_client import (
+    GenerationCancelled,
+    request_generated_prompt,
+)
 from promptwriter.services.lm_studio_api import ensure_model_loaded
 from promptwriter.services.lora import (
     enforce_lora_trigger_prefix,
@@ -32,6 +35,10 @@ from promptwriter.storage.profile_store import (
     profile_context_length,
     profile_request_kwargs,
 )
+from promptwriter.ui.generation_cancel import (
+    GenerationCancelMixin,
+    raise_if_generation_cancelled,
+)
 from promptwriter.utils.text import (
     format_as_single_line_prompts,
     is_numeric_result,
@@ -39,7 +46,7 @@ from promptwriter.utils.text import (
 )
 
 
-class ImagePromptTabMixin:
+class ImagePromptTabMixin(GenerationCancelMixin):
     def _build_image_prompt_tab(self):
         tab = self.image_prompt_tab
         tab.grid_columnconfigure(0, weight=1, uniform="image_columns")
@@ -536,6 +543,9 @@ class ImagePromptTabMixin:
             self._image_lm_wrap_busy = False
 
     def _generate_image_prompt(self):
+        if self._generation_cancel_event("image") is not None:
+            self._cancel_image_generation()
+            return
         if self.generate_image_prompt_button.cget("state") == "disabled":
             return
         if not self._selected_image_path:
@@ -620,7 +630,8 @@ class ImagePromptTabMixin:
         self.image_output_text.configure(state="normal")
         self.image_output_text.delete("1.0", "end")
         self.image_output_text.configure(state="disabled")
-        self.generate_image_prompt_button.configure(state="disabled")
+        cancel_event = self._begin_generation("image")
+        self.generate_image_prompt_button.configure(text="Stop", state="normal")
         self.image_status_label.configure(
             text=(
                 "Unloading ComfyUI / Forge Neo VRAM..."
@@ -647,9 +658,32 @@ class ImagePromptTabMixin:
                 force_single_line,
                 free_external_vram_first,
                 fallback_models,
+                cancel_event,
             ),
             daemon=True,
         ).start()
+
+    def _cancel_image_generation(self):
+        if not self._cancel_generation("image"):
+            return False
+        self._apply_image_cancelled_ui()
+        return True
+
+    def _apply_image_cancelled_ui(self):
+        self.generate_image_prompt_button.configure(
+            text="Generate Prompt from Image", state="normal"
+        )
+        self.select_image_button.configure(state="normal")
+        self.image_status_label.configure(
+            text="Generation cancelled.", text_color="gray"
+        )
+        self.image_time_label.configure(text="Time: --", text_color="gray")
+
+    def _on_image_generation_cancelled(self, cancel_event):
+        if self._generation_cancel_event("image") is not cancel_event:
+            return
+        self._finish_generation("image", cancel_event)
+        self._apply_image_cancelled_ui()
 
     def _image_generation_worker(
         self,
@@ -666,21 +700,26 @@ class ImagePromptTabMixin:
         force_single_line,
         free_external_vram_first=False,
         fallback_models=None,
+        cancel_event=None,
     ):
         status_callback = lambda message: self.after(
-            0, self.set_retry_status, message, "image"
+            0, self.set_retry_status, message, "image", cancel_event
         )
         start_time = None
         elapsed = None
         try:
+            raise_if_generation_cancelled(cancel_event)
             if engine == LOCAL_ENGINE and free_external_vram_first:
                 self._free_external_vram_in_worker("image")
+                raise_if_generation_cancelled(cancel_event)
             if engine == LOCAL_ENGINE:
                 ensure_model_loaded(
                     api_model,
                     context_length=generation_settings.get("context_length"),
                 )
+                raise_if_generation_cancelled(cancel_event)
             image_base64 = optimize_image_for_api(image_path)
+            raise_if_generation_cancelled(cancel_event)
             start_time = time.time()
             generated_prompt, quota, total_used, model_used = request_generated_prompt(
                 engine,
@@ -700,15 +739,22 @@ class ImagePromptTabMixin:
                 fallback_models=fallback_models,
                 status_callback=status_callback,
                 return_model=True,
+                cancel_event=cancel_event,
             )
+            raise_if_generation_cancelled(cancel_event)
             elapsed = time.time() - start_time
             if engine == LOCAL_ENGINE and auto_unload:
                 self._auto_unload_lm_studio_model()
+                raise_if_generation_cancelled(cancel_event)
             generated_prompt = enforce_lora_trigger_prefix(
                 generated_prompt, trigger_words
             )
             if not generated_prompt or is_numeric_result(generated_prompt):
                 raise ValueError("The generation result was not prompt text.")
+            raise_if_generation_cancelled(cancel_event)
+        except GenerationCancelled:
+            self.after(0, self._on_image_generation_cancelled, cancel_event)
+            return
         except requests.exceptions.RequestException as error:
             if start_time is not None:
                 elapsed = time.time() - start_time
@@ -719,6 +765,7 @@ class ImagePromptTabMixin:
                 "image",
                 elapsed,
                 engine,
+                cancel_event,
             )
             return
         except Exception as error:
@@ -731,6 +778,7 @@ class ImagePromptTabMixin:
                 "image",
                 elapsed,
                 engine,
+                cancel_event,
             )
             return
         self.after(
@@ -747,6 +795,7 @@ class ImagePromptTabMixin:
             image_path,
             force_single_line,
             model_used,
+            cancel_event,
         )
 
     def _on_image_generation_success(
@@ -762,22 +811,34 @@ class ImagePromptTabMixin:
         image_path,
         force_single_line,
         model_used=None,
+        cancel_event=None,
     ):
+        if not self._is_generation_current("image", cancel_event):
+            return
         if not isinstance(generated_prompt, str):
             self._on_image_generation_error(
-                "LLM", "The generation result was not prompt text.", elapsed
+                "LLM",
+                "The generation result was not prompt text.",
+                elapsed,
+                cancel_event,
             )
             return
         if force_single_line:
             generated_prompt = format_as_single_line_prompts(generated_prompt)
         if is_numeric_result(generated_prompt):
             self._on_image_generation_error(
-                "LLM", "The generation result was not prompt text.", elapsed
+                "LLM",
+                "The generation result was not prompt text.",
+                elapsed,
+                cancel_event,
             )
             return
         if not generated_prompt:
             self._on_image_generation_error(
-                "LLM", "The generation result was empty.", elapsed
+                "LLM",
+                "The generation result was empty.",
+                elapsed,
+                cancel_event,
             )
             return
         used_model = model_used or api_model
@@ -794,12 +855,15 @@ class ImagePromptTabMixin:
             )
         except (OSError, ValueError, sqlite3.Error) as error:
             history_error = f"Generated, but could not save history: {error}"
+        self._finish_generation("image", cancel_event)
         self.image_output_text.configure(state="normal")
         self.image_output_text.delete("1.0", "end")
         self.image_output_text.insert("1.0", generated_prompt)
         self.image_time_label.configure(text=f"Time: {elapsed:.1f}s")
         self.image_output_text.configure(state="disabled")
-        self.generate_image_prompt_button.configure(state="normal")
+        self.generate_image_prompt_button.configure(
+            text="Generate Prompt from Image", state="normal"
+        )
         self._update_quota_label(
             self.image_quota_label, engine, quota, total_used
         )
@@ -815,12 +879,15 @@ class ImagePromptTabMixin:
         )
         self._refresh_history()
 
-    def _on_image_generation_error(self, engine, error_message, elapsed=None):
+    def _on_image_generation_error(
+        self, engine, error_message, elapsed=None, cancel_event=None
+    ):
         self.handle_generation_error(
             f"{engine} image prompt generation failed: {error_message}",
             "image",
             elapsed,
             engine,
+            cancel_event,
         )
 
     def _copy_image_output(self):

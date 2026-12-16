@@ -15,7 +15,10 @@ from promptwriter.config import (
     ROUGH_IDEA_CACHE_PATH,
     SYSTEM_PROMPTS_DIR,
 )
-from promptwriter.services.llm_client import request_generated_prompt
+from promptwriter.services.llm_client import (
+    GenerationCancelled,
+    request_generated_prompt,
+)
 from promptwriter.services.lm_studio_api import ensure_model_loaded
 from promptwriter.services.lora import (
     enforce_lora_trigger_prefix,
@@ -29,13 +32,17 @@ from promptwriter.storage.profile_store import (
     profile_context_length,
     profile_request_kwargs,
 )
+from promptwriter.ui.generation_cancel import (
+    GenerationCancelMixin,
+    raise_if_generation_cancelled,
+)
 from promptwriter.utils.text import (
     format_as_single_line_prompts,
     is_numeric_result,
 )
 
 
-class GeneratorTabMixin:
+class GeneratorTabMixin(GenerationCancelMixin):
     def _build_generator_tab(self):
         tab = self.generator_tab
         tab.grid_columnconfigure(0, weight=1, uniform="generator_columns")
@@ -471,6 +478,9 @@ class GeneratorTabMixin:
             self._generator_controls_sync_active = False
 
     def _generate_prompt(self):
+        if self._generation_cancel_event("generator") is not None:
+            self._cancel_generator_generation()
+            return
         if self.generate_button.cget("state") == "disabled":
             return
 
@@ -561,7 +571,8 @@ class GeneratorTabMixin:
         self.output_text.configure(state="normal")
         self.output_text.delete("1.0", "end")
         self.output_text.configure(state="disabled")
-        self.generate_button.configure(state="disabled")
+        cancel_event = self._begin_generation("generator")
+        self.generate_button.configure(text="Stop", state="normal")
         self.status_label.configure(
             text=(
                 "Unloading ComfyUI / Forge Neo VRAM..."
@@ -584,9 +595,29 @@ class GeneratorTabMixin:
                 force_single_line,
                 free_external_vram_first,
                 fallback_models,
+                cancel_event,
             ),
             daemon=True,
         ).start()
+
+    def _cancel_generator_generation(self):
+        if not self._cancel_generation("generator"):
+            return False
+        self._apply_generator_cancelled_ui()
+        return True
+
+    def _apply_generator_cancelled_ui(self):
+        self.generate_button.configure(text="Generate Prompt", state="normal")
+        self.status_label.configure(
+            text="Generation cancelled.", text_color="gray"
+        )
+        self.time_label.configure(text="Time: --", text_color="gray")
+
+    def _on_generator_generation_cancelled(self, cancel_event):
+        if self._generation_cancel_event("generator") is not cancel_event:
+            return
+        self._finish_generation("generator", cancel_event)
+        self._apply_generator_cancelled_ui()
 
     def _generation_worker(
         self,
@@ -599,20 +630,24 @@ class GeneratorTabMixin:
         force_single_line,
         free_external_vram_first=False,
         fallback_models=None,
+        cancel_event=None,
     ):
         status_callback = lambda message: self.after(
-            0, self.set_retry_status, message, "generator"
+            0, self.set_retry_status, message, "generator", cancel_event
         )
         start_time = None
         elapsed = None
         try:
+            raise_if_generation_cancelled(cancel_event)
             if engine == LOCAL_ENGINE and free_external_vram_first:
                 self._free_external_vram_in_worker("generator")
+                raise_if_generation_cancelled(cancel_event)
             if engine == LOCAL_ENGINE:
                 ensure_model_loaded(
                     api_model,
                     context_length=generation_settings.get("context_length"),
                 )
+                raise_if_generation_cancelled(cancel_event)
             start_time = time.time()
             generated_prompt, quota, total_used, model_used = request_generated_prompt(
                 engine,
@@ -631,15 +666,24 @@ class GeneratorTabMixin:
                 fallback_models=fallback_models,
                 status_callback=status_callback,
                 return_model=True,
+                cancel_event=cancel_event,
             )
+            raise_if_generation_cancelled(cancel_event)
             elapsed = time.time() - start_time
             if engine == LOCAL_ENGINE and generation_settings["auto_unload"]:
                 self._auto_unload_lm_studio_model()
+                raise_if_generation_cancelled(cancel_event)
             generated_prompt = enforce_lora_trigger_prefix(
                 generated_prompt, generation_settings.get("trigger_words", "")
             )
             if not generated_prompt or is_numeric_result(generated_prompt):
                 raise ValueError("The generation result was not prompt text.")
+            raise_if_generation_cancelled(cancel_event)
+        except GenerationCancelled:
+            self.after(
+                0, self._on_generator_generation_cancelled, cancel_event
+            )
+            return
         except requests.exceptions.RequestException as error:
             if start_time is not None:
                 elapsed = time.time() - start_time
@@ -650,6 +694,7 @@ class GeneratorTabMixin:
                 "generator",
                 elapsed,
                 engine,
+                cancel_event,
             )
             return
         except Exception as error:
@@ -662,6 +707,7 @@ class GeneratorTabMixin:
                 "generator",
                 elapsed,
                 engine,
+                cancel_event,
             )
             return
 
@@ -678,6 +724,7 @@ class GeneratorTabMixin:
             api_model,
             force_single_line,
             model_used,
+            cancel_event,
         )
 
     def _on_generation_success(
@@ -692,22 +739,34 @@ class GeneratorTabMixin:
         api_model,
         force_single_line,
         model_used=None,
+        cancel_event=None,
     ):
+        if not self._is_generation_current("generator", cancel_event):
+            return
         if not isinstance(generated_prompt, str):
             self._on_generation_error(
-                "LLM", "The generation result was not prompt text.", elapsed
+                "LLM",
+                "The generation result was not prompt text.",
+                elapsed,
+                cancel_event,
             )
             return
         if force_single_line:
             generated_prompt = format_as_single_line_prompts(generated_prompt)
         if is_numeric_result(generated_prompt):
             self._on_generation_error(
-                "LLM", "The generation result was not prompt text.", elapsed
+                "LLM",
+                "The generation result was not prompt text.",
+                elapsed,
+                cancel_event,
             )
             return
         if not generated_prompt:
             self._on_generation_error(
-                "LLM", "The generation result was empty.", elapsed
+                "LLM",
+                "The generation result was empty.",
+                elapsed,
+                cancel_event,
             )
             return
         used_model = model_used or api_model
@@ -723,12 +782,13 @@ class GeneratorTabMixin:
             )
         except (OSError, ValueError, sqlite3.Error) as error:
             history_error = f"Generated, but could not save history: {error}"
+        self._finish_generation("generator", cancel_event)
         self.output_text.configure(state="normal")
         self.output_text.delete("1.0", "end")
         self.output_text.insert("1.0", generated_prompt)
         self.time_label.configure(text=f"Time: {elapsed:.1f}s")
         self.output_text.configure(state="disabled")
-        self.generate_button.configure(state="normal")
+        self.generate_button.configure(text="Generate Prompt", state="normal")
         self._update_quota_label(
             self.quota_label, engine, quota, total_used
         )
@@ -743,12 +803,15 @@ class GeneratorTabMixin:
             self.status_label.configure(text="Ready", text_color="gray")
         self._refresh_history()
 
-    def _on_generation_error(self, engine, error_message, elapsed=None):
+    def _on_generation_error(
+        self, engine, error_message, elapsed=None, cancel_event=None
+    ):
         self.handle_generation_error(
             f"{engine} generation failed: {error_message}",
             "generator",
             elapsed,
             engine,
+            cancel_event,
         )
 
     def _copy_output(self):

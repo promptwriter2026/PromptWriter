@@ -3,6 +3,7 @@ import json
 import re
 import sqlite3
 import tempfile
+import threading
 import time
 import tkinter
 import unittest
@@ -28,8 +29,9 @@ from promptwriter.services.prompt_builder import (
     assemble_image_request,
     assemble_text_request,
 )
-from promptwriter.ui import generator_tab, help_tab
+from promptwriter.ui import generator_tab, help_tab, image_tab
 from promptwriter.ui.generator_tab import GeneratorTabMixin
+from promptwriter.ui.image_tab import ImagePromptTabMixin
 from promptwriter.ui.model_selector import (
     ModelSelectorMixin,
     build_selection_payload,
@@ -2956,6 +2958,515 @@ class EngineModelPersistenceTests(unittest.TestCase):
             )
             host.update_engine_color.assert_called_once_with()
             host._persist_selection_state.assert_called_once_with()
+
+
+class _FakeCancelEvent:
+    def __init__(self, trigger_on_wait=True):
+        self.wait_delays = []
+        self.trigger_on_wait = trigger_on_wait
+        self._set = False
+
+    def is_set(self):
+        return self._set
+
+    def set(self):
+        self._set = True
+
+    def wait(self, timeout):
+        self.wait_delays.append(timeout)
+        if self.trigger_on_wait:
+            self._set = True
+            return True
+        time.sleep(timeout)
+        return self._set
+
+
+class LlmCancellationTests(unittest.TestCase):
+    def test_cancel_before_request_raises_without_http_call(self):
+        cancel_event = threading.Event()
+        cancel_event.set()
+        with patch.object(llm_client.requests, "post") as post:
+            with self.assertRaises(llm_client.GenerationCancelled):
+                llm_client.request_generated_prompt(
+                    "Groq",
+                    "key",
+                    "model",
+                    "USER",
+                    cancel_event=cancel_event,
+                )
+        post.assert_not_called()
+
+    def test_gemini_retry_backoff_wait_is_interrupted_by_cancel(self):
+        cancel_event = _FakeCancelEvent()
+        messages = []
+        sleep_fn = Mock(side_effect=AssertionError("sleep should be cancelled"))
+        response = FakeResponse(
+            {
+                "error": {
+                    "code": 503,
+                    "status": "UNAVAILABLE",
+                    "message": "The model is overloaded.",
+                }
+            },
+            status_code=503,
+        )
+        with patch.object(llm_client.requests, "post", return_value=response) as post:
+            with self.assertRaises(llm_client.GenerationCancelled):
+                llm_client.request_generated_prompt(
+                    "Gemini",
+                    "key",
+                    "gemini-3.5-flash",
+                    "USER",
+                    fallback_models=["gemini-3.5-flash-lite"],
+                    status_callback=messages.append,
+                    sleep_fn=sleep_fn,
+                    jitter_fn=lambda _min, _max: 0.0,
+                    cancel_event=cancel_event,
+                )
+        self.assertEqual(post.call_count, 1)
+        self.assertEqual(cancel_event.wait_delays, [2.0])
+        sleep_fn.assert_not_called()
+        self.assertEqual(messages, ["Gemini 503 overloaded, retrying (1/3)..."])
+
+    def test_429_retry_wait_is_interrupted_by_cancel(self):
+        cancel_event = _FakeCancelEvent()
+        response = FakeResponse(
+            {"error": {"code": 429, "message": "quota reached"}},
+            status_code=429,
+        )
+        with patch.object(llm_client.requests, "post", return_value=response):
+            with self.assertRaises(llm_client.GenerationCancelled):
+                llm_client.request_generated_prompt(
+                    "Gemini",
+                    "key",
+                    "gemini-3.5-flash",
+                    "USER",
+                    sleep_fn=Mock(),
+                    jitter_fn=lambda _min, _max: 0.5,
+                    cancel_event=cancel_event,
+                )
+        self.assertEqual(cancel_event.wait_delays, [2.5])
+
+    def test_real_backoff_wait_stops_promptly_when_cancelled(self):
+        cancel_event = threading.Event()
+        response = FakeResponse(
+            {"error": {"code": 503, "status": "UNAVAILABLE"}},
+            status_code=503,
+        )
+
+        def cancel_later():
+            time.sleep(0.05)
+            cancel_event.set()
+
+        canceller = threading.Thread(target=cancel_later, daemon=True)
+        canceller.start()
+        started = time.time()
+        with patch.object(
+            llm_client, "GEMINI_5XX_BACKOFF_SECONDS", (30.0,)
+        ), patch.object(llm_client.requests, "post", return_value=response):
+            with self.assertRaises(llm_client.GenerationCancelled):
+                llm_client.request_generated_prompt(
+                    "Gemini",
+                    "key",
+                    "gemini-3.5-flash",
+                    "USER",
+                    jitter_fn=lambda _min, _max: 0.0,
+                    cancel_event=cancel_event,
+                )
+        canceller.join(1)
+        self.assertLess(time.time() - started, 1.5)
+
+    def test_cancel_after_http_response_is_ignored(self):
+        cancel_event = threading.Event()
+
+        def post_and_cancel(*_args, **_kwargs):
+            cancel_event.set()
+            return chat_response("late prompt")
+
+        with patch.object(
+            llm_client.requests, "post", side_effect=post_and_cancel
+        ):
+            with self.assertRaises(llm_client.GenerationCancelled):
+                llm_client.request_generated_prompt(
+                    LOCAL_ENGINE,
+                    "local-key",
+                    "local-model",
+                    "USER",
+                    base_url="http://127.0.0.1:1234",
+                    cancel_event=cancel_event,
+                )
+
+    def test_cancel_during_gemini_error_skips_fallback_model(self):
+        cancel_event = threading.Event()
+
+        def post_and_cancel(*_args, **_kwargs):
+            cancel_event.set()
+            return FakeResponse(
+                {"error": {"code": 400, "message": "bad request"}},
+                status_code=400,
+            )
+
+        with patch.object(
+            llm_client.requests, "post", side_effect=post_and_cancel
+        ) as post:
+            with self.assertRaises(llm_client.GenerationCancelled):
+                llm_client.request_generated_prompt(
+                    "Gemini",
+                    "key",
+                    "gemini-3.5-flash",
+                    "USER",
+                    fallback_models=["gemini-3.5-flash-lite"],
+                    cancel_event=cancel_event,
+                )
+        self.assertEqual(post.call_count, 1)
+
+
+class _FakeWidget:
+    def __init__(self, **options):
+        self.options = {"state": "normal", "text": ""}
+        self.options.update(options)
+
+    def configure(self, **kwargs):
+        self.options.update(kwargs)
+
+    def cget(self, key):
+        return self.options.get(key)
+
+    def get(self, *_args):
+        return ""
+
+
+class _FakeText:
+    def __init__(self):
+        self.text = ""
+        self.state = "disabled"
+
+    def configure(self, **kwargs):
+        if "state" in kwargs:
+            self.state = kwargs["state"]
+
+    def delete(self, *_args):
+        self.text = ""
+
+    def insert(self, *_args):
+        self.text = _args[-1]
+
+    def get(self, *_args):
+        return self.text
+
+
+class _FakeGeneratorCancelHost(GeneratorTabMixin):
+    def __init__(self):
+        self.generate_button = _FakeWidget(
+            state="normal", text="Generate Prompt"
+        )
+        self.status_label = _FakeWidget(text="Ready")
+        self.time_label = _FakeWidget(text="Time: --")
+        self.quota_label = _FakeWidget(text="Quota: N/A")
+        self.output_text = _FakeText()
+        self.errors = []
+        self.after_jobs = []
+
+    def after(self, _delay, callback, *args):
+        self.after_jobs.append((callback, args))
+
+    def flush_after(self):
+        jobs, self.after_jobs = self.after_jobs, []
+        for callback, args in jobs:
+            callback(*args)
+
+    def set_retry_status(self, message, context, cancel_event=None):
+        if cancel_event is not None and not self._is_generation_current(
+            context, cancel_event
+        ):
+            return
+        self.status_label.configure(text=message, text_color="orange")
+
+    def handle_generation_error(
+        self, error_msg, context, elapsed=None, engine=None, cancel_event=None
+    ):
+        if cancel_event is not None and not self._is_generation_current(
+            context, cancel_event
+        ):
+            return False
+        self._finish_generation(context, cancel_event)
+        self.errors.append(error_msg)
+        self.generate_button.configure(text="Generate Prompt", state="normal")
+        self.status_label.configure(text="Generation failed", text_color="red")
+        return True
+
+    def _free_external_vram_in_worker(self, _context):
+        pass
+
+    def _auto_unload_lm_studio_model(self):
+        pass
+
+    def _update_quota_label(self, *_args):
+        pass
+
+    def _refresh_history(self):
+        pass
+
+
+class _FakeImageCancelHost(ImagePromptTabMixin):
+    def __init__(self):
+        self.generate_image_prompt_button = _FakeWidget(
+            state="normal", text="Generate Prompt from Image"
+        )
+        self.select_image_button = _FakeWidget(state="normal", text="Select Image")
+        self.image_status_label = _FakeWidget(text="Ready")
+        self.image_time_label = _FakeWidget(text="Time: --")
+        self.image_quota_label = _FakeWidget(text="Quota: N/A")
+        self.image_output_text = _FakeText()
+        self.errors = []
+        self.after_jobs = []
+
+    def after(self, _delay, callback, *args):
+        self.after_jobs.append((callback, args))
+
+    def flush_after(self):
+        jobs, self.after_jobs = self.after_jobs, []
+        for callback, args in jobs:
+            callback(*args)
+
+    def set_retry_status(self, message, context, cancel_event=None):
+        if cancel_event is not None and not self._is_generation_current(
+            context, cancel_event
+        ):
+            return
+        self.image_status_label.configure(text=message, text_color="orange")
+
+    def handle_generation_error(
+        self, error_msg, context, elapsed=None, engine=None, cancel_event=None
+    ):
+        if cancel_event is not None and not self._is_generation_current(
+            context, cancel_event
+        ):
+            return False
+        self._finish_generation(context, cancel_event)
+        self.errors.append(error_msg)
+        self.generate_image_prompt_button.configure(
+            text="Generate Prompt from Image", state="normal"
+        )
+        self.image_status_label.configure(
+            text="Generation failed", text_color="red"
+        )
+        return True
+
+    def _free_external_vram_in_worker(self, _context):
+        pass
+
+    def _auto_unload_lm_studio_model(self):
+        pass
+
+    def _update_quota_label(self, *_args):
+        pass
+
+    def _refresh_history(self):
+        pass
+
+
+class GenerationCancelControlTests(unittest.TestCase):
+    def test_generator_stop_toggle_cancels_active_generation(self):
+        host = _FakeGeneratorCancelHost()
+        cancel_event = host._begin_generation("generator")
+        host.generate_button.configure(text="Stop", state="normal")
+        host._generate_prompt()
+        self.assertTrue(cancel_event.is_set())
+        self.assertIsNone(host._generation_cancel_event("generator"))
+        self.assertEqual(host.generate_button.options["text"], "Generate Prompt")
+        self.assertEqual(host.generate_button.options["state"], "normal")
+        self.assertEqual(
+            host.status_label.options["text"], "Generation cancelled."
+        )
+        self.assertEqual(host.errors, [])
+
+    def test_generator_worker_cancel_during_request_resets_ui(self):
+        host = _FakeGeneratorCancelHost()
+        cancel_event = host._begin_generation("generator")
+        host.generate_button.configure(text="Stop", state="normal")
+        started = threading.Event()
+
+        def fake_request(*_args, **kwargs):
+            started.set()
+            if not kwargs.get("cancel_event").wait(2):
+                raise AssertionError("cancel was not signalled")
+            raise llm_client.GenerationCancelled("Generation cancelled.")
+
+        with patch.object(
+            generator_tab, "request_generated_prompt", side_effect=fake_request
+        ) as request:
+            worker = threading.Thread(
+                target=host._generation_worker,
+                args=(
+                    "Groq",
+                    "key",
+                    "model",
+                    {"system": "", "user": "idea"},
+                    "idea",
+                    {"temperature": 0.7, "auto_unload": False},
+                    True,
+                    False,
+                    None,
+                    cancel_event,
+                ),
+            )
+            worker.start()
+            self.assertTrue(started.wait(2))
+            self.assertTrue(host._cancel_generator_generation())
+            worker.join(2)
+        self.assertFalse(worker.is_alive())
+        host.flush_after()
+        self.assertEqual(request.call_args.kwargs["cancel_event"], cancel_event)
+        self.assertEqual(host.errors, [])
+        self.assertEqual(host.generate_button.options["text"], "Generate Prompt")
+        self.assertEqual(host.generate_button.options["state"], "normal")
+        self.assertEqual(
+            host.status_label.options["text"], "Generation cancelled."
+        )
+        self.assertEqual(host.output_text.text, "")
+
+    def test_generator_late_worker_callbacks_are_ignored(self):
+        host = _FakeGeneratorCancelHost()
+        cancel_event = host._begin_generation("generator")
+        host._cancel_generator_generation()
+        host._on_generation_success(
+            "late prompt",
+            "Groq",
+            None,
+            0,
+            0.1,
+            "idea",
+            {"temperature": 0.7},
+            "model",
+            True,
+            "model",
+            cancel_event,
+        )
+        host._on_generation_error("Groq", "late failure", 0.1, cancel_event)
+        host.set_retry_status("late retry", "generator", cancel_event)
+        self.assertEqual(host.output_text.text, "")
+        self.assertEqual(host.errors, [])
+        self.assertEqual(
+            host.status_label.options["text"], "Generation cancelled."
+        )
+
+        new_event = host._begin_generation("generator")
+        host.generate_button.configure(text="Stop", state="normal")
+        host._on_generation_success(
+            "stale prompt",
+            "Groq",
+            None,
+            0,
+            0.1,
+            "idea",
+            {"temperature": 0.7},
+            "model",
+            True,
+            "model",
+            cancel_event,
+        )
+        host._on_generation_error("Groq", "stale failure", 0.1, cancel_event)
+        self.assertEqual(host.output_text.text, "")
+        self.assertEqual(host.errors, [])
+        self.assertEqual(host.generate_button.options["text"], "Stop")
+        self.assertIs(host._generation_cancel_event("generator"), new_event)
+
+    def test_image_stop_toggle_cancels_active_generation(self):
+        host = _FakeImageCancelHost()
+        cancel_event = host._begin_generation("image")
+        host.generate_image_prompt_button.configure(text="Stop", state="normal")
+        host._generate_image_prompt()
+        self.assertTrue(cancel_event.is_set())
+        self.assertIsNone(host._generation_cancel_event("image"))
+        self.assertEqual(
+            host.generate_image_prompt_button.options["text"],
+            "Generate Prompt from Image",
+        )
+        self.assertEqual(host.select_image_button.options["state"], "normal")
+        self.assertEqual(
+            host.image_status_label.options["text"], "Generation cancelled."
+        )
+        self.assertEqual(host.errors, [])
+
+    def test_image_worker_cancel_during_request_resets_ui(self):
+        host = _FakeImageCancelHost()
+        cancel_event = host._begin_generation("image")
+        host.generate_image_prompt_button.configure(text="Stop", state="normal")
+        started = threading.Event()
+
+        def fake_request(*_args, **kwargs):
+            started.set()
+            if not kwargs.get("cancel_event").wait(2):
+                raise AssertionError("cancel was not signalled")
+            raise llm_client.GenerationCancelled("Generation cancelled.")
+
+        with patch.object(
+            image_tab, "optimize_image_for_api", return_value="image-data"
+        ), patch.object(
+            image_tab, "request_generated_prompt", side_effect=fake_request
+        ) as request:
+            worker = threading.Thread(
+                target=host._image_generation_worker,
+                args=(
+                    "Groq",
+                    "key",
+                    "vision-model",
+                    {"system": "", "user": "describe"},
+                    "image.png",
+                    "",
+                    0.1,
+                    False,
+                    "context",
+                    {"temperature": 0.1, "auto_unload": False},
+                    True,
+                    False,
+                    None,
+                    cancel_event,
+                ),
+            )
+            worker.start()
+            self.assertTrue(started.wait(2))
+            self.assertTrue(host._cancel_image_generation())
+            worker.join(2)
+        self.assertFalse(worker.is_alive())
+        host.flush_after()
+        self.assertEqual(request.call_args.kwargs["cancel_event"], cancel_event)
+        self.assertEqual(host.errors, [])
+        self.assertEqual(
+            host.generate_image_prompt_button.options["text"],
+            "Generate Prompt from Image",
+        )
+        self.assertEqual(
+            host.generate_image_prompt_button.options["state"], "normal"
+        )
+        self.assertEqual(
+            host.image_status_label.options["text"], "Generation cancelled."
+        )
+        self.assertEqual(host.image_output_text.text, "")
+
+    def test_image_late_success_callback_is_ignored(self):
+        host = _FakeImageCancelHost()
+        cancel_event = host._begin_generation("image")
+        host._cancel_image_generation()
+        host._on_image_generation_success(
+            "late prompt",
+            "Groq",
+            None,
+            0,
+            0.1,
+            "context",
+            {"temperature": 0.1},
+            "vision-model",
+            "image.png",
+            True,
+            "vision-model",
+            cancel_event,
+        )
+        self.assertEqual(host.image_output_text.text, "")
+        self.assertEqual(
+            host.image_status_label.options["text"], "Generation cancelled."
+        )
 
 
 class GeminiFetchFastTests(unittest.TestCase):

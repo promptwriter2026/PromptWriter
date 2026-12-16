@@ -1,5 +1,6 @@
 import random
 import re
+import threading
 import time
 from urllib.parse import quote
 
@@ -47,6 +48,56 @@ class GeminiAPIError(requests.exceptions.RequestException):
         self.status_code = status_code
         self.api_status = api_status
         self.allow_failover = allow_failover
+
+
+class GenerationCancelled(Exception):
+    """Raised when an in-progress generation is cancelled by the user."""
+
+
+def _raise_if_cancelled(cancel_event):
+    if cancel_event is not None and cancel_event.is_set():
+        raise GenerationCancelled("Generation cancelled.")
+
+
+def _wait_with_cancel(cancel_event, sleep_fn, delay):
+    _raise_if_cancelled(cancel_event)
+    if cancel_event is None:
+        sleep_fn(delay)
+        return
+    wait = getattr(cancel_event, "wait", None)
+    if callable(wait):
+        if wait(delay) or cancel_event.is_set():
+            raise GenerationCancelled("Generation cancelled.")
+        return
+    sleep_fn(delay)
+    _raise_if_cancelled(cancel_event)
+
+
+def _post_with_cancel(url, headers, payload, timeout, cancel_event):
+    if cancel_event is None:
+        return requests.post(url, headers=headers, json=payload, timeout=timeout)
+    _raise_if_cancelled(cancel_event)
+    result = {}
+    finished = threading.Event()
+
+    def _make_request():
+        try:
+            result["response"] = requests.post(
+                url, headers=headers, json=payload, timeout=timeout
+            )
+        except Exception as error:
+            result["error"] = error
+        finally:
+            finished.set()
+
+    threading.Thread(target=_make_request, daemon=True).start()
+    while not finished.wait(0.05):
+        if cancel_event.is_set():
+            raise GenerationCancelled("Generation cancelled.")
+    _raise_if_cancelled(cancel_event)
+    if "error" in result:
+        raise result["error"]
+    return result["response"]
 
 
 def _presence_penalty_value(value):
@@ -226,18 +277,29 @@ def _wait_before_retry(
     api_error,
     attempt,
     total,
+    cancel_event=None,
 ):
+    _raise_if_cancelled(cancel_event)
     if status_callback:
         if api_error.status_code is None:
             message = f"Gemini connection error, retrying ({attempt}/{total})..."
         else:
             message = _gemini_retry_message(api_error.status_code, attempt, total)
         status_callback(message)
-    sleep_fn(base_delay + jitter_fn(GEMINI_RETRY_JITTER_MIN, GEMINI_RETRY_JITTER_MAX))
+    delay = base_delay + jitter_fn(GEMINI_RETRY_JITTER_MIN, GEMINI_RETRY_JITTER_MAX)
+    _wait_with_cancel(cancel_event, sleep_fn, delay)
 
 
 def _request_gemini_attempt(
-    api_key, model, payload, *, status_callback, sleep_fn, jitter_fn, timeout
+    api_key,
+    model,
+    payload,
+    *,
+    status_callback,
+    sleep_fn,
+    jitter_fn,
+    timeout,
+    cancel_event=None,
 ):
     url = _gemini_url(model)
     headers = {
@@ -247,10 +309,13 @@ def _request_gemini_attempt(
     transient_retries = 0
     rate_limit_retries = 0
     while True:
+        _raise_if_cancelled(cancel_event)
         try:
-            response = requests.post(
-                url, headers=headers, json=payload, timeout=timeout
+            response = _post_with_cancel(
+                url, headers, payload, timeout, cancel_event
             )
+        except GenerationCancelled:
+            raise
         except requests.exceptions.RequestException as error:
             kind = "transient"
             api_error = GeminiAPIError(
@@ -259,8 +324,11 @@ def _request_gemini_attempt(
                 allow_failover=True,
             )
         else:
+            _raise_if_cancelled(cancel_event)
             if 200 <= response.status_code < 300:
-                return _parse_gemini_response(response)
+                parsed = _parse_gemini_response(response)
+                _raise_if_cancelled(cancel_event)
+                return parsed
             status_code, message, api_status = _gemini_error_details(response)
             kind = _gemini_error_kind(status_code)
             api_error = GeminiAPIError(
@@ -281,6 +349,7 @@ def _request_gemini_attempt(
                 api_error,
                 transient_retries,
                 GEMINI_5XX_MAX_RETRIES,
+                cancel_event=cancel_event,
             )
             continue
         if kind == "rate_limited" and rate_limit_retries < GEMINI_429_MAX_RETRIES:
@@ -293,6 +362,7 @@ def _request_gemini_attempt(
                 api_error,
                 rate_limit_retries,
                 GEMINI_429_MAX_RETRIES,
+                cancel_event=cancel_event,
             )
             continue
         raise api_error
@@ -308,6 +378,7 @@ def _request_gemini(
     sleep_fn=None,
     jitter_fn=None,
     timeout=60,
+    cancel_event=None,
 ):
     if sleep_fn is None:
         sleep_fn = time.sleep
@@ -316,6 +387,7 @@ def _request_gemini(
     models = _gemini_candidate_models(api_model, fallback_models)
     last_error = None
     for index, model in enumerate(models):
+        _raise_if_cancelled(cancel_event)
         if index > 0 and status_callback:
             status_callback(f"Switching to fallback model {model}...")
         try:
@@ -327,12 +399,14 @@ def _request_gemini(
                 sleep_fn=sleep_fn,
                 jitter_fn=jitter_fn,
                 timeout=timeout,
+                cancel_event=cancel_event,
             )
         except GeminiAPIError as error:
             last_error = error
             if not error.allow_failover:
                 raise
             continue
+        _raise_if_cancelled(cancel_event)
         return generated_text, total_used, model
     if last_error is not None:
         raise last_error
@@ -360,7 +434,9 @@ def request_generated_prompt(
     return_model=False,
     sleep_fn=None,
     jitter_fn=None,
+    cancel_event=None,
 ):
+    _raise_if_cancelled(cancel_event)
     system_text, user_text = _split_request_text(request_text, system_prompt)
     default_top_p = DEFAULT_VISION_TOP_P if image_base64 else DEFAULT_TEXT_TOP_P
 
@@ -453,10 +529,15 @@ def request_generated_prompt(
             sleep_fn=sleep_fn,
             jitter_fn=jitter_fn,
             timeout=timeout,
+            cancel_event=cancel_event,
         )
         quota = None
     else:
-        response = requests.post(url, headers=headers, json=payload, timeout=timeout)
+        _raise_if_cancelled(cancel_event)
+        response = _post_with_cancel(
+            url, headers, payload, timeout, cancel_event
+        )
+        _raise_if_cancelled(cancel_event)
         response.raise_for_status()
         quota = None
         if engine == "Groq":
@@ -465,6 +546,7 @@ def request_generated_prompt(
                 response.headers.get("x-ratelimit-limit-tokens"),
             )
         response_data = response.json()
+        _raise_if_cancelled(cancel_event)
         if not isinstance(response_data, dict):
             raise ValueError(f"{engine} returned an invalid response.")
         usage = response_data.get("usage", {})
@@ -498,6 +580,7 @@ def request_generated_prompt(
             raise ValueError(f"{engine} returned an empty response.")
 
     generated_text = strip_think_tags(generated_text)
+    _raise_if_cancelled(cancel_event)
     if not generated_text:
         raise ValueError(
             f"{engine} returned only reasoning text without a final answer."
@@ -510,6 +593,7 @@ def request_generated_prompt(
             f"{engine} returned numeric content instead of a generated prompt: "
             f"{generated_text}"
         )
+    _raise_if_cancelled(cancel_event)
     if return_model:
         return generated_text, quota, total_used, model_used
     if include_quota:

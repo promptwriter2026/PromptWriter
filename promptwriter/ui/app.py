@@ -362,6 +362,7 @@ class PromptGeneratorApp(
 
     def on_closing(self):
         self._closing = True
+        self._signal_cancel_all_generations()
         self._stop_vram_polling()
         self._save_rough_idea()
         self.save_ui_state()
@@ -382,26 +383,41 @@ class PromptGeneratorApp(
                 text_color="#ffffff",
             )
 
-    def set_retry_status(self, message, context):
+    def set_retry_status(self, message, context, cancel_event=None):
+        if cancel_event is not None and not self._is_generation_current(
+            context, cancel_event
+        ):
+            return
         if context == "image":
             status_label = self.image_status_label
         else:
             status_label = self.status_label
         status_label.configure(text=message, text_color="orange")
 
-    def handle_generation_error(self, error_msg, context, elapsed=None, engine=None):
+    def handle_generation_error(
+        self, error_msg, context, elapsed=None, engine=None, cancel_event=None
+    ):
+        if cancel_event is not None and not self._is_generation_current(
+            context, cancel_event
+        ):
+            return False
+        self._finish_generation(context, cancel_event)
         if context == "image":
             output_text = self.image_output_text
             timer_label = self.image_time_label
             status_label = self.image_status_label
-            self.generate_image_prompt_button.configure(state="normal")
+            self.generate_image_prompt_button.configure(
+                text="Generate Prompt from Image", state="normal"
+            )
             self.select_image_button.configure(state="normal")
             self._update_quota_label(self.image_quota_label, engine, None)
         else:
             output_text = self.output_text
             timer_label = self.time_label
             status_label = self.status_label
-            self.generate_button.configure(state="normal")
+            self.generate_button.configure(
+                text="Generate Prompt", state="normal"
+            )
             self._update_quota_label(self.quota_label, engine, None)
 
         output_text.configure(state="normal")
@@ -412,3 +428,4 @@ class PromptGeneratorApp(
             text=f"Time: {elapsed:.1f}s" if elapsed is not None else "Time: --"
         )
         status_label.configure(text="Generation failed", text_color="red")
+        return True
